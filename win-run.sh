@@ -42,4 +42,22 @@ fi
 # （emulator.exe の実測と同じ教訓）。/mnt/c は C:\ に変換されて子プロセスへ引き継がれる。
 # 端末を閉じると WSL2 の VM 終了に伴いアプリも終了するので、常駐させたいときは
 # Windows 側（win-run.bat または Explorer）から起動する。
-cd /mnt/c && exec "$EXE" "$@"
+
+# アプリは Windows プロセスのため /mnt/* の Linux パスが見えない。
+# /mnt/* で始まる引数は wslpath -w で Windows パスへ変換して渡す。
+ARGS=()
+for arg in "$@"; do
+  case "$arg" in
+    /mnt/*)
+      if wslpath_win=$(wslpath -w "$arg" 2>/dev/null); then
+        ARGS+=("$wslpath_win")
+      else
+        echo "[win-run] パスを変換できません（そのまま渡します）: $arg" >&2
+        ARGS+=("$arg")
+      fi
+      ;;
+    *) ARGS+=("$arg") ;;
+  esac
+done
+
+cd /mnt/c && exec "$EXE" "${ARGS[@]}"
