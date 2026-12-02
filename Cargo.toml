@@ -1,0 +1,8 @@
+[workspace]
+resolver = "2"
+members = ["crates/app", "crates/model"]
+
+# gpui は Windows クロスビルド対応のため third_party に vendor してある
+# （build.rs の shader 組み込みがホスト(Linux)で空振りする問題を回避）
+[patch.crates-io]
+gpui = { path = "third_party/gpui" }

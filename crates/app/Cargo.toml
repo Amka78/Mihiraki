@@ -1,0 +1,12 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = "0.2.2"
+image = "0.25.10"
+model = { path = "../model" }
+
+[build-dependencies]
+embed-manifest = "1.5"
