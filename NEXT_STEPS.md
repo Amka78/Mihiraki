@@ -21,6 +21,9 @@ cargo test -p model
 # Windows バイナリをビルドして起動（WSL から）
 ./win-run.sh release [画像ファイルまたはディレクトリ...]
 
+# 引数は Linux パス（/mnt/d/...）のまま渡してよい（win-run.sh が wslpath -w で自動変換）
+./win-run.sh release "/mnt/d/Linuxの教科書"
+
 # Windows 側から起動する場合
 win-run.bat release
 ```
