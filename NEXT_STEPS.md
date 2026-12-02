@@ -1,0 +1,49 @@
+# spread — 開発・検証メモ（NEXT_STEPS）
+
+スキャン本の見開き閲覧・編集デスクトップアプリ（GPUI 0.2.2 / Rust）。
+
+## 現在の状態（2026-12-02）
+
+| 項目 | 状態 |
+|---|---|
+| crates/app（見開き/単ページ閲覧 UI・ページ送り・回転・undo/redo） | 実装済み |
+| crates/model（EditOp/EditHistory/Book、テスト 17 本） | 実装済み・green |
+| Windows release ビルド（cargo-xwin） | 成功 |
+| Windows でのウィンドウ起動 | 確認済み（空状態・引数なし） |
+| 実画像での見開き表示・編集操作 | **未検証（要実機確認）** |
+
+## ビルドと実行
+
+```bash
+# テスト（ホスト）
+cargo test -p model
+
+# Windows バイナリをビルドして起動（WSL から）
+./win-run.sh release [画像ファイルまたはディレクトリ...]
+
+# Windows 側から起動する場合
+win-run.bat release
+```
+
+ウィンドウ内キー: `←/→`・`PgUp/PgDn`・`Space` ページ送り / `V` 見開き・単ページ切替 / `R`・`L` ±90° 回転 / `U`・`Shift+U` undo/redo / `Ctrl+Q` 終了。
+
+## 既知の制約・注意点
+
+- **release ビルド限定で動く**。debug ビルドは GPUI が HLSL シェーダーを実行時に `env!("CARGO_MANIFEST_DIR")`（ビルド機 WSL の絶対パス）から読み込むため、Windows 側でパス解決に失敗して `Error creating DirectWriteTextSystem (os error 3)` で panic する（仕様上の制約）。動作確認は必ず `win-run.sh release ...`。
+- **gpui 0.2.2 は third_party/gpui に vendor 済み**。release でも gpui の build.rs がシェーダー組み込みをホスト（Linux）で行わないため、`directx_renderer.rs` の include 先を `prebuilt/shaders_bytes.rs` に 1 行パッチしてある（root Cargo.toml の `[patch.crates-io]` で参照）。
+  - `prebuilt/shaders_bytes.rs` の再生成（gpui を更新したとき等）: `python3 scripts/gen_shaders_bytes.py`
+  - 前提: Windows 側に fxc.exe（Windows Kits 10 の x64）があること。スクリプトは WSL interop で実行する。
+- キー名は GPUI の形式に従う（`pageup`/`pagedown` はハイフンなし。`page-up` は InvalidKeystrokeError で panic する）。
+- 起動デバッグ用の `dbg_log()`（main.rs）が `C:\temp\spread-debug.log` に書く。初期検証後は削除予定。
+
+## 検証手順（未検証分）
+
+1. スキャン画像のあるディレクトリを決める（1 ページ = 1 画像、自然順で並ぶ）。
+2. `./win-run.sh release <そのディレクトリ>` で起動。
+3. 見開き 2 枚表示・ページ送り・`V` 切替・`R`/`L` 回転・`U` undo を順に確認。
+4. 問題なければ `Ctrl+Q` で終了。
+
+## 次の優先順
+
+1. 上記の実画像で見開き表示の実機確認（ユーザー操作）。
+2. 確認が取れたら M4 以降（一括編集 UI など）の設計。
