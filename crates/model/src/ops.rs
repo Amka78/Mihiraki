@@ -1,0 +1,329 @@
+use image::{DynamicImage, Rgb, RgbImage, imageops};
+use imageproc::geometric_transformations::{Interpolation, rotate_about_center};
+use serde::{Deserialize, Serialize};
+
+/// ページ画像に対する非破壊編集操作。
+///
+/// 元画像は書き換えず、この操作の列が履歴に記録され、表示・エクスポート時に
+/// 元画像へ先頭から適用される。プロジェクト保存のため serde 対応。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum EditOp {
+    /// 90° 単位の回転（0 は無操作）。
+    Rotate { quarter_turns: i32 },
+    /// スキャンの傾き補正。正の値は時計回り。
+    Deskew { degrees: f64 },
+    /// 指定矩形（x, y, w, h）で切り出し。
+    Crop { x: u32, y: u32, w: u32, h: u32 },
+    /// レベル補正: 黒点・白点のリマップとガンマ（1.0 でガンマなし）。
+    Level { black: u8, white: u8, gamma: f32 },
+    /// メディアンフィルタによるノイズ除去。strength は窓半径 (1..=4)。
+    Denoise { strength: u8 },
+    /// スポット除去: 指定円の周囲（リング）の中央値で円内を埋める。
+    SpotRemove { x: u32, y: u32, radius: u32 },
+}
+
+impl EditOp {
+    /// UI 表示用のラベル。
+    pub fn label(&self) -> String {
+        match self {
+            EditOp::Rotate { quarter_turns } => {
+                format!("回転 {}°", quarter_turns.rem_euclid(4) * 90)
+            }
+            EditOp::Deskew { degrees } => format!("デスキュー {:.1}°", degrees),
+            EditOp::Crop { w, h, .. } => format!("トリミング {}×{}", w, h),
+            EditOp::Level { black, white, .. } => format!("レベル補正 {}-{}", black, white),
+            EditOp::Denoise { strength } => format!("ノイズ除去 {}", strength),
+            EditOp::SpotRemove { .. } => "スポット除去".to_string(),
+        }
+    }
+
+    /// 画像へ適用する。size が変わらない操作もあれば、変わる操作もある。
+    pub fn apply(&self, img: &mut DynamicImage) {
+        match self {
+            EditOp::Rotate { quarter_turns } => match quarter_turns.rem_euclid(4) {
+                1 => *img = img.rotate90(),
+                2 => *img = img.rotate180(),
+                3 => *img = img.rotate270(),
+                _ => {}
+            },
+            EditOp::Deskew { degrees } => {
+                if degrees.abs() > f64::EPSILON {
+                    // imageproc の rotate_about_center はラジアン指定・ImageBuffer 入力
+                    let theta = (*degrees as f32).to_radians();
+                    let rotated = rotate_about_center(
+                        &img.to_rgba8(),
+                        theta,
+                        Interpolation::Bilinear,
+                        RGBA_WHITE,
+                    );
+                    *img = DynamicImage::ImageRgba8(rotated);
+                }
+            }
+            EditOp::Crop { x, y, w, h } => {
+                let (iw, ih) = (img.width(), img.height());
+                let x = (*x).min(iw.saturating_sub(1));
+                let y = (*y).min(ih.saturating_sub(1));
+                let w = (*w).min(iw - x);
+                let h = (*h).min(ih - y);
+                if w > 0 && h > 0 {
+                    // DynamicImage の crop は Rgba8 に正規化される
+                    *img = DynamicImage::ImageRgba8(imageops::crop_imm(img, x, y, w, h).to_image());
+                }
+            }
+            EditOp::Level { black, white, gamma } => apply_level(img, *black, *white, *gamma),
+            EditOp::Denoise { strength } => {
+                if *strength > 0 {
+                    *img = DynamicImage::ImageRgb8(median_filter_rgb(
+                        &img.to_rgb8(),
+                        (*strength).clamp(1, 4) as u32,
+                    ));
+                }
+            }
+            EditOp::SpotRemove { x, y, radius } => apply_spot_remove(img, *x, *y, *radius),
+        }
+    }
+}
+
+const RGBA_WHITE: image::Rgba<u8> = image::Rgba([255, 255, 255, 255]);
+
+/// 各チャンネル独立のメディアンフィルタ（image 0.25 には median_filter が無いため自前）。
+/// 窓は (2*radius+1)²、境界は窓内の有効ピクセルのみで中央値を取る。
+fn median_filter_rgb(img: &RgbImage, radius: u32) -> RgbImage {
+    let (w, h) = img.dimensions();
+    let r = radius as i64;
+    let mut out = RgbImage::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            let mut chans = [Vec::new(), Vec::new(), Vec::new()];
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    let xx = x as i64 + dx;
+                    let yy = y as i64 + dy;
+                    if xx >= 0 && yy >= 0 && xx < w as i64 && yy < h as i64 {
+                        let p = img.get_pixel(xx as u32, yy as u32);
+                        chans[0].push(p[0]);
+                        chans[1].push(p[1]);
+                        chans[2].push(p[2]);
+                    }
+                }
+            }
+            for c in 0..3 {
+                chans[c].sort_unstable();
+            }
+            out.put_pixel(x, y, Rgb([chans[0][chans[0].len() / 2], chans[1][chans[1].len() / 2], chans[2][chans[2].len() / 2]]));
+        }
+    }
+    out
+}
+
+/// 黒点 black を 0、白点 white を 255 にリマップし、ガンマ補正をかける。
+/// ガンマの指数は 1/gamma（gamma > 1 で暗部が明るくなる）。
+fn apply_level(img: &mut DynamicImage, black: u8, white: u8, gamma: f32) {
+    if black >= white {
+        return;
+    }
+    let black = black as f32;
+    let range = (white as f32 - black).max(1.0);
+    let exponent = if gamma > 0.0 { 1.0 / gamma } else { 1.0 };
+    let map = move |v: u8| -> u8 {
+        let v = (v as f32 - black).clamp(0.0, 255.0) * 255.0 / range / 255.0;
+        let v = v.powf(exponent);
+        (v * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+
+    let src = img.to_rgb8();
+    let (w, h) = (src.width(), src.height());
+    let out = RgbImage::from_fn(w, h, |x, y| {
+        let p = src.get_pixel(x, y);
+        Rgb([map(p[0]), map(p[1]), map(p[2])])
+    });
+    *img = DynamicImage::ImageRgb8(out);
+}
+
+/// 指定円（中心 x, y, 半径 radius）を、その周囲のリング状領域の中央値で塗りつぶす。
+fn apply_spot_remove(img: &mut DynamicImage, x: u32, y: u32, radius: u32) {
+    let r = radius.max(1) as i64;
+    let mut rgb = img.to_rgb8();
+    let (w, h) = (rgb.width(), rgb.height());
+    let cx = (x as i64).min(w as i64 - 1).max(0);
+    let cy = (y as i64).min(h as i64 - 1).max(0);
+
+    let mut ring: Vec<(u8, u8, u8)> = Vec::new();
+    let (x0, x1) = ((cx - 2 * r).max(0) as u32, ((cx + 2 * r).min(w as i64 - 1) as u32));
+    let (y0, y1) = ((cy - 2 * r).max(0) as u32, ((cy + 2 * r).min(h as i64 - 1) as u32));
+    for yy in y0..=y1 {
+        for xx in x0..=x1 {
+            let dx = xx as i64 - cx;
+            let dy = yy as i64 - cy;
+            let d = ((dx * dx + dy * dy) as f64).sqrt();
+            if d > r as f64 && d <= 2.0 * r as f64 {
+                let p = rgb.get_pixel(xx, yy);
+                ring.push((p[0], p[1], p[2]));
+            }
+        }
+    }
+    if ring.is_empty() {
+        return;
+    }
+    let median = |idx: usize| -> u8 {
+        let mut v: Vec<u8> = ring
+            .iter()
+            .map(|p| match idx {
+                0 => p.0,
+                1 => p.1,
+                _ => p.2,
+            })
+            .collect();
+        v.sort_unstable();
+        v[v.len() / 2]
+    };
+    let fill = [median(0), median(1), median(2)];
+    for yy in (cy - r).max(0) as u32..=(cy + r).min(h as i64 - 1) as u32 {
+        for xx in (cx - r).max(0) as u32..=(cx + r).min(w as i64 - 1) as u32 {
+            let dx = xx as i64 - cx;
+            let dy = yy as i64 - cy;
+            if dx * dx + dy * dy <= r * r {
+                rgb.put_pixel(xx, yy, Rgb(fill));
+            }
+        }
+    }
+    *img = DynamicImage::ImageRgb8(rgb);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::{GrayImage, Luma};
+
+    /// w×h の画像で、ピクセル値が x + w*y になるパターン（小サイズ限定の u8）。
+    fn pattern(w: u32, h: u32) -> DynamicImage {
+        DynamicImage::ImageRgb8(RgbImage::from_fn(w, h, |x, y| {
+            Rgb([(x + w * y) as u8, 0, 0])
+        }))
+    }
+
+    fn gray(v: u8) -> DynamicImage {
+        DynamicImage::ImageLuma8(GrayImage::from_pixel(1, 1, Luma([v])))
+    }
+
+    fn pixel0(img: &DynamicImage) -> u8 {
+        img.to_rgb8().get_pixel(0, 0)[0]
+    }
+
+    #[test]
+    fn rotate_180_twice_is_identity() {
+        let img = pattern(3, 2);
+        let mut a = img.clone();
+        let mut b = img.clone();
+        EditOp::Rotate { quarter_turns: 2 }.apply(&mut a);
+        EditOp::Rotate { quarter_turns: 2 }.apply(&mut a);
+        EditOp::Rotate { quarter_turns: 4 }.apply(&mut b);
+        // quarter_turns 4 = 一周
+        assert_eq!(a.to_rgb8(), img.to_rgb8());
+        assert_eq!(b.to_rgb8(), img.to_rgb8());
+    }
+
+    #[test]
+    fn crop_extracts_rect() {
+        let mut img = pattern(4, 4);
+        EditOp::Crop { x: 1, y: 1, w: 2, h: 2 }.apply(&mut img);
+        let rgb = img.to_rgb8();
+        assert_eq!((rgb.width(), rgb.height()), (2, 2));
+        assert_eq!(rgb.get_pixel(0, 0)[0], 5); // 1 + 4*1
+        assert_eq!(rgb.get_pixel(1, 1)[0], 10); // 2 + 4*2
+    }
+
+    #[test]
+    fn level_maps_black_and_white_points() {
+        let cases = [(0u8, 0u8), (64, 128), (128, 255), (255, 255)];
+        for (input, expected) in cases {
+            let mut img = gray(input);
+            EditOp::Level { black: 0, white: 128, gamma: 1.0 }.apply(&mut img);
+            assert_eq!(pixel0(&img), expected, "input={}", input);
+        }
+    }
+
+    #[test]
+    fn level_gamma_brightens_darks() {
+        let mut img = gray(64);
+        EditOp::Level { black: 0, white: 255, gamma: 2.0 }.apply(&mut img);
+        assert_eq!(pixel0(&img), 128); // 255 * (64/255)^(1/2) ≈ 127.7
+    }
+
+    #[test]
+    fn level_noop_when_black_ge_white() {
+        let mut img = gray(200);
+        EditOp::Level { black: 255, white: 128, gamma: 1.0 }.apply(&mut img);
+        assert_eq!(pixel0(&img), 200);
+    }
+
+    #[test]
+    fn denoise_removes_isolated_pixel() {
+        let mut img = DynamicImage::ImageLuma8(GrayImage::from_fn(5, 5, |x, y| {
+            Luma([if (x, y) == (2, 2) { 255 } else { 0 }])
+        }));
+        EditOp::Denoise { strength: 1 }.apply(&mut img);
+        let out = img.to_luma8();
+        assert_eq!(out.get_pixel(2, 2)[0], 0, "中央の孤立画素が消える");
+        assert_eq!((out.width(), out.height()), (5, 5));
+    }
+
+    #[test]
+    fn spot_remove_fills_disc_from_ring() {
+        // 黒背景に半径 2 の白い円 → 周囲リングは黒なので中央値で黒に埋まる
+        let mut img = DynamicImage::ImageLuma8(GrayImage::from_fn(9, 9, |x, y| {
+            let dx = x as i64 - 4;
+            let dy = y as i64 - 4;
+            Luma([if dx * dx + dy * dy <= 4 { 255 } else { 0 }])
+        }));
+        EditOp::SpotRemove { x: 4, y: 4, radius: 2 }.apply(&mut img);
+        let out = img.to_luma8();
+        assert!(out.get_pixel(4, 4)[0] < 128, "円内が埋まる");
+        assert_eq!((out.width(), out.height()), (9, 9));
+    }
+
+    #[test]
+    fn deskew_zero_is_identity() {
+        let img = pattern(3, 2);
+        let mut a = img.clone();
+        EditOp::Deskew { degrees: 0.0 }.apply(&mut a);
+        assert_eq!(a.to_rgb8(), img.to_rgb8());
+    }
+
+    #[test]
+    fn deskew_slight_is_approx_identity_in_interior() {
+        // 微小角のデスキューは白背景で四隅を埋める（imageproc の仕様）。
+        // 中心から離れた黒い領域がくずれず、寸法が保たれることを検証する。
+        let mut img = DynamicImage::ImageLuma8(GrayImage::from_pixel(16, 16, Luma([0])));
+        EditOp::Deskew { degrees: 1.5 }.apply(&mut img);
+        let out = img.to_rgba8();
+        assert_eq!((out.width(), out.height()), (16, 16));
+        // 中央 4x4 は完全に黒のまま
+        for y in 6..10 {
+            for x in 6..10 {
+                assert_eq!(out.get_pixel(x, y)[0], 0, "中央は黒のまま ({},{})", x, y);
+            }
+        }
+    }
+
+    #[test]
+    fn deskew_slight_keeps_dimensions_and_white_background() {
+        // 目的: 微小角では寸法が保たれ、隅は白で埋まる
+        let mut img = DynamicImage::ImageLuma8(GrayImage::from_pixel(8, 8, Luma([0])));
+        EditOp::Deskew { degrees: 1.5 }.apply(&mut img);
+        let out = img.to_rgba8();
+        assert_eq!((out.width(), out.height()), (8, 8));
+        // 中央付近は黒のまま、どこかに白背景が現れる
+        assert_eq!(out.get_pixel(4, 4)[0], 0);
+        let has_white = out.pixels().any(|p| p[0] > 200 && p[1] > 200 && p[2] > 200);
+        assert!(has_white, "回転によって白背景が現れる");
+    }
+
+    #[test]
+    fn labels_are_human_readable() {
+        assert_eq!(EditOp::Rotate { quarter_turns: 1 }.label(), "回転 90°");
+        assert_eq!(EditOp::Rotate { quarter_turns: -1 }.label(), "回転 270°");
+        assert_eq!(EditOp::Crop { x: 0, y: 0, w: 12, h: 34 }.label(), "トリミング 12×34");
+        assert_eq!(EditOp::Deskew { degrees: 1.25 }.label(), "デスキュー 1.2°");
+    }
+}
