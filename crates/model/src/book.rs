@@ -95,6 +95,8 @@ pub struct Book {
     pages: Vec<Page>,
     /// ページ ID → (revision, レンダリング結果)。revision が変わったら再合成。
     rendered: HashMap<PageId, (u64, DynamicImage)>,
+    /// ページ ID → (revision, サムネイル用縮小画像)。revision が変わったら再合成。
+    thumbs: HashMap<PageId, (u64, DynamicImage)>,
 }
 
 impl Book {
@@ -120,6 +122,7 @@ impl Book {
         let before = self.pages.len();
         self.pages.retain(|p| p.id != id);
         self.rendered.remove(&id);
+        self.thumbs.remove(&id);
         before != self.pages.len()
     }
 
@@ -179,6 +182,34 @@ impl Book {
             self.rendered.insert(id, (revision, image));
         }
         self.rendered.get(&id).map(|(_, image)| image)
+    }
+
+    /// サムネイル用の縮小画像（revision キーでキャッシュ）。
+    /// max_w×max_h の枠に縦横比を保って収まるよう縮小する（拡大はしない）。
+    pub fn render_thumb(&mut self, id: PageId, max_w: u32, max_h: u32) -> Option<&DynamicImage> {
+        let revision = self.page(id)?.revision();
+        let fresh = matches!(
+            self.thumbs.get(&id),
+            Some((cached, _)) if *cached == revision
+        );
+        if !fresh {
+            let image = self.page(id)?.render();
+            let (w, h) = (image.width(), image.height());
+            let scale = (max_w as f32 / w.max(1) as f32)
+                .min(max_h as f32 / h.max(1) as f32)
+                .min(1.0);
+            let thumb = if scale < 1.0 {
+                image.resize(
+                    (w as f32 * scale).round().max(1.0) as u32,
+                    (h as f32 * scale).round().max(1.0) as u32,
+                    image::imageops::FilterType::Triangle,
+                )
+            } else {
+                image
+            };
+            self.thumbs.insert(id, (revision, thumb));
+        }
+        self.thumbs.get(&id).map(|(_, image)| image)
     }
 }
 
@@ -267,5 +298,24 @@ mod tests {
         assert!(book.page(id).unwrap().is_single_display());
         book.page_mut(id).unwrap().set_single_display(false);
         assert!(!book.page(id).unwrap().is_single_display());
+    }
+
+    #[test]
+    fn thumb_fits_bounds_and_invalidates_on_edit() {
+        let mut book = Book::new("テスト");
+        let id = book.add_page(page_img(400, 800, [10, 10, 10]));
+
+        // 400x800 を 100x100 枠に収める == 50x100（縮小のみ）
+        let t = book.render_thumb(id, 100, 100).unwrap();
+        assert_eq!((t.width(), t.height()), (50, 100));
+
+        // 回転 90° → 800x400 になり枠に合わせて 100x50 に再生成される（revision で無効化）
+        book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
+        let t2 = book.render_thumb(id, 100, 100).unwrap();
+        assert_eq!((t2.width(), t2.height()), (100, 50));
+
+        // 枠より小さい画像は拡大しない
+        let small = book.add_page(page_img(10, 10, [0, 0, 0]));
+        assert_eq!((book.render_thumb(small, 100, 100).unwrap().width(), book.render_thumb(small, 100, 100).unwrap().height()), (10, 10));
     }
 }

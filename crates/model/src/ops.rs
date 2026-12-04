@@ -20,6 +20,8 @@ pub enum EditOp {
     Denoise { strength: u8 },
     /// スポット除去: 指定円の周囲（リング）の中央値で円内を埋める。
     SpotRemove { x: u32, y: u32, radius: u32 },
+    /// 指定サイズへの拡大縮小（縦横比を無視して width×height に変形）。
+    Resize { width: u32, height: u32 },
 }
 
 impl EditOp {
@@ -34,6 +36,7 @@ impl EditOp {
             EditOp::Level { black, white, .. } => format!("レベル補正 {}-{}", black, white),
             EditOp::Denoise { strength } => format!("ノイズ除去 {}", strength),
             EditOp::SpotRemove { .. } => "スポット除去".to_string(),
+            EditOp::Resize { width, height } => format!("リサイズ {}×{}", width, height),
         }
     }
 
@@ -80,6 +83,15 @@ impl EditOp {
                 }
             }
             EditOp::SpotRemove { x, y, radius } => apply_spot_remove(img, *x, *y, *radius),
+            EditOp::Resize { width, height } => {
+                if *width > 0 && *height > 0 {
+                    *img = img.resize_exact(
+                        *width,
+                        *height,
+                        image::imageops::FilterType::Triangle,
+                    );
+                }
+            }
         }
     }
 }
@@ -325,5 +337,22 @@ mod tests {
         assert_eq!(EditOp::Rotate { quarter_turns: -1 }.label(), "回転 270°");
         assert_eq!(EditOp::Crop { x: 0, y: 0, w: 12, h: 34 }.label(), "トリミング 12×34");
         assert_eq!(EditOp::Deskew { degrees: 1.25 }.label(), "デスキュー 1.2°");
+        assert_eq!(EditOp::Resize { width: 100, height: 200 }.label(), "リサイズ 100×200");
+    }
+
+    #[test]
+    fn resize_changes_dimensions_exact() {
+        let mut img = pattern(3, 2);
+        EditOp::Resize { width: 12, height: 6 }.apply(&mut img);
+        assert_eq!((img.width(), img.height()), (12, 6));
+    }
+
+    #[test]
+    fn resize_zero_dimension_is_noop() {
+        let mut img = pattern(3, 2);
+        EditOp::Resize { width: 0, height: 10 }.apply(&mut img);
+        assert_eq!((img.width(), img.height()), (3, 2));
+        EditOp::Resize { width: 10, height: 0 }.apply(&mut img);
+        assert_eq!((img.width(), img.height()), (3, 2));
     }
 }

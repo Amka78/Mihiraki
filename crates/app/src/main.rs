@@ -48,6 +48,7 @@ enum Tool {
     Level,
     Denoise,
     SpotRemove,
+    Resize,
 }
 
 impl Tool {
@@ -59,6 +60,7 @@ impl Tool {
             Tool::Level => "レベル",
             Tool::Denoise => "ノイズ",
             Tool::SpotRemove => "スポット",
+            Tool::Resize => "リサイズ",
         }
     }
 
@@ -76,6 +78,7 @@ impl Tool {
             Tool::Level => "tool-level",
             Tool::Denoise => "tool-denoise",
             Tool::SpotRemove => "tool-spot",
+            Tool::Resize => "tool-resize",
         }
     }
 }
@@ -105,6 +108,8 @@ struct ParamState {
     level_white: u8,
     denoise: u8,
     spot_radius: u32,
+    resize_w: u32,
+    resize_h: u32,
 }
 
 impl Default for ParamState {
@@ -115,6 +120,8 @@ impl Default for ParamState {
             level_white: 255,
             denoise: 1,
             spot_radius: 10,
+            resize_w: 1000,
+            resize_h: 1400,
         }
     }
 }
@@ -135,6 +142,8 @@ enum ParamNudge {
     LevelWhite(i8),
     Denoise(i8),
     SpotRadius(i32),
+    ResizeW(i32),
+    ResizeH(i32),
 }
 
 // レイアウト定数。キャンバスのマウス座標計算と要素の高さで共用する。
@@ -144,6 +153,14 @@ const TOOLBAR_R1_H: f32 = 34.0;
 const TOOLBAR_PARAM_H: f32 = 30.0;
 const CANVAS_PAD: f32 = 8.0;
 const TILE_GAP: f32 = 4.0;
+/// 右サイドパネル（ページ一覧）の幅
+const PANEL_W: f32 = 184.0;
+/// パネル内サムネイルの縮小キャッシュ上限（モデルの render_thumb に渡す）
+const THUMB_MAX_W: u32 = 160;
+const THUMB_MAX_H: u32 = 240;
+/// パネル内サムネイルの表示枠
+const THUMB_BOX_W: f32 = 44.0;
+const THUMB_BOX_H: f32 = 60.0;
 
 struct SpreadWindow {
     focus_handle: FocusHandle,
@@ -156,6 +173,8 @@ struct SpreadWindow {
     images: HashMap<PageId, (u64, Arc<RenderImage>)>,
     /// PageId → 表示用画像のピクセル寸法（マウス→画像座標の変換用）
     render_dims: HashMap<PageId, (u32, u32)>,
+    /// PageId → (revision, パネル用サムネイル画像)
+    thumbs: HashMap<PageId, (u64, Arc<RenderImage>)>,
     /// 選択中の編集ツール
     tool: Tool,
     /// 適用範囲
@@ -185,6 +204,7 @@ impl SpreadWindow {
             offset: 0,
             images: HashMap::new(),
             render_dims: HashMap::new(),
+            thumbs: HashMap::new(),
             tool: Tool::Rotate,
             scope: ApplyScope::Visible,
             params: ParamState::default(),
@@ -246,11 +266,6 @@ impl SpreadWindow {
             .unwrap_or(0)
     }
 
-    /// 現在の表示枚数（スロットのページ数）
-    fn visible_len(&self) -> usize {
-        self.current_slot().len()
-    }
-
     /// ページ送りの移動量（スロット単位）
     fn step(&self) -> usize {
         1
@@ -289,6 +304,20 @@ impl SpreadWindow {
         };
         self.render_dims.insert(id, dims);
         dims
+    }
+
+    /// ページのサムネイル画像（パネル用・縮小キャッシュ）。revision が変わったら再合成。
+    fn page_thumb(&mut self, id: PageId) -> Option<Arc<RenderImage>> {
+        let revision = self.book.page(id)?.revision();
+        if let Some((cached_rev, cached)) = self.thumbs.get(&id)
+            && *cached_rev == revision
+        {
+            return Some(cached.clone());
+        }
+        let thumb = self.book.render_thumb(id, THUMB_MAX_W, THUMB_MAX_H)?;
+        let image = Arc::new(to_render_image(thumb));
+        self.thumbs.insert(id, (revision, image.clone()));
+        Some(image)
     }
 
     /// フィット表示の全ページ共通スケール（原寸モードは 1.0）。
@@ -428,6 +457,18 @@ impl SpreadWindow {
     fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
         self.drag = None;
+        // リサイズは表示中ページの現在サイズを初期値にする（適用直前の実寸を基準に調整）
+        if tool == Tool::Resize {
+            if let Some(index) = self.current_slot().first().copied()
+                && let Some(id) = self.page_at(index)
+            {
+                let (w, h) = self.page_render_dims(id);
+                if w > 0 && h > 0 {
+                    self.params.resize_w = w;
+                    self.params.resize_h = h;
+                }
+            }
+        }
     }
 
     /// パラメータの増減（範囲内にクランプ）
@@ -452,10 +493,16 @@ impl SpreadWindow {
                 self.params.spot_radius =
                     (self.params.spot_radius as i32 + d).clamp(1, 100) as u32;
             }
+            ParamNudge::ResizeW(d) => {
+                self.params.resize_w = (self.params.resize_w as i32 + d).clamp(1, 20000) as u32;
+            }
+            ParamNudge::ResizeH(d) => {
+                self.params.resize_h = (self.params.resize_h as i32 + d).clamp(1, 20000) as u32;
+            }
         }
     }
 
-    /// パラメータ行の「適用」: デスキュー・レベル・ノイズを現在値で適用する
+    /// パラメータ行の「適用」: デスキュー・レベル・ノイズ・リサイズを現在値で適用する
     fn apply_param_tool(&mut self, cx: &mut Context<Self>) {
         let p = &self.params;
         let op = match self.tool {
@@ -466,6 +513,10 @@ impl SpreadWindow {
                 gamma: 1.0,
             },
             Tool::Denoise => EditOp::Denoise { strength: p.denoise },
+            Tool::Resize => EditOp::Resize {
+                width: p.resize_w,
+                height: p.resize_h,
+            },
             _ => return,
         };
         self.apply_scoped(op);
@@ -548,6 +599,17 @@ impl SpreadWindow {
         self.offset = self.slot_index_of(target);
     }
 
+    /// パネルのサムネイルクリックで該当ページへ移動する（スロット単位の位置に正規化）
+    fn jump_to(&mut self, page: usize, cx: &mut Context<Self>) {
+        if page >= self.page_count() {
+            return;
+        }
+        self.selected = Some(page);
+        self.offset = self.slot_index_of(page);
+        self.status = Some(format!("p.{} に移動", page + 1));
+        cx.notify();
+    }
+
     // ---- キャンバス（マウス）操作 ----
 
     /// ツールバー領域の合計高さ（パラメータ行の有無で変わる）
@@ -556,49 +618,66 @@ impl SpreadWindow {
     }
 
     /// キャンバス領域（ウィンドウ座標）。描画とマウス座標変換で共用。
+    /// 右サイドパネル分の幅を差し引く。
     fn canvas_bounds(&self, window: &mut Window) -> Bounds<Pixels> {
         let bounds_size = window.bounds().size;
         let h = (f32::from(bounds_size.height) - HEADER_H - self.toolbar_height() - FOOTER_H).max(0.0);
+        let w = (f32::from(bounds_size.width) - PANEL_W).max(0.0);
         Bounds {
             origin: Point::new(px(0.0), px(HEADER_H)),
-            size: size(px(f32::from(bounds_size.width)), px(h)),
+            size: size(px(w), px(h)),
         }
     }
 
-    /// 表示中ページのタイル矩形（ウィンドウ座標）。flex レイアウトと同じ計算。
-    fn tile_rects(&self, window: &mut Window) -> Vec<(usize, Bounds<Pixels>)> {
+    /// 表示中ページのタイル矩形（キャンバス相対座標）。
+    /// 各タイルは画像の表示サイズ（共通スケール × ピクセル寸法）そのものとし、
+    /// グループ（タイル列）をキャンバス内で横・縦とも中央に配置する。
+    /// 描画（canvas）とマウス座標変換（point_to_image）で同じ関数を使う。
+    fn canvas_tiles(&mut self, window: &mut Window) -> Vec<(usize, Bounds<Pixels>)> {
         let count = self.page_count();
         if count == 0 {
             return Vec::new();
         }
         let cb = self.canvas_bounds(window);
-        let n = self.visible_len();
         let slot = self.current_slot();
-        if slot.len() != n {
-            return Vec::new();
+        let scale = self.display_scale(window);
+
+        // (ページ index, タイル幅, タイル高さ)
+        let mut items: Vec<(usize, f32, f32)> = Vec::with_capacity(slot.len());
+        for &i in &slot {
+            let Some(id) = self.page_at(i) else { continue };
+            let (iw, ih) = self.page_render_dims(id);
+            items.push((i, iw as f32 * scale, ih as f32 * scale));
         }
-        let inner_w = (f32::from(cb.size.width) - CANVAS_PAD * 2.0).max(0.0);
-        let tile_w = (inner_w - TILE_GAP * (n as f32 - 1.0)) / n as f32;
-        let tile_h = (f32::from(cb.size.height) - CANVAS_PAD * 2.0).max(0.0);
-        (0..n)
-            .map(|i| {
-                let x = f32::from(cb.origin.x) + CANVAS_PAD + i as f32 * (tile_w + TILE_GAP);
-                let y = f32::from(cb.origin.y) + CANVAS_PAD;
-                (
-                    slot[i],
-                    Bounds {
-                        origin: Point::new(px(x), px(y)),
-                        size: size(px(tile_w), px(tile_h)),
-                    },
-                )
-            })
-            .collect()
+        let group_w: f32 = items
+            .iter()
+            .enumerate()
+            .map(|(k, (_, w, _))| if k == 0 { *w } else { *w + TILE_GAP })
+            .sum();
+        let group_h = items.iter().map(|(_, _, h)| *h).fold(0.0f32, f32::max);
+
+        let x0 = ((f32::from(cb.size.width) - group_w) / 2.0).max(0.0);
+        let y0 = ((f32::from(cb.size.height) - group_h) / 2.0).max(0.0);
+        let mut x = x0;
+        let mut out = Vec::with_capacity(items.len());
+        for (index, w, h) in items {
+            out.push((
+                index,
+                Bounds {
+                    origin: Point::new(px(x), px(y0 + (group_h - h) / 2.0)),
+                    size: size(px(w.max(1.0)), px(h.max(1.0))),
+                },
+            ));
+            x += w + TILE_GAP;
+        }
+        out
     }
 
     /// ウィンドウ座標 → (ページ index, 画像ピクセル x, y)。ページ外なら None。
     fn point_to_image(&mut self, p: Point<Pixels>, window: &mut Window) -> Option<(usize, u32, u32)> {
-        let (px, py) = (f32::from(p.x), f32::from(p.y));
-        for (index, rect) in self.tile_rects(window) {
+        // canvas_tiles はキャンバス相対座標（ヘッダー分を除く）
+        let (px, py) = (f32::from(p.x), f32::from(p.y) - HEADER_H);
+        for (index, rect) in self.canvas_tiles(window) {
             let (rx, ry, rw, rh) = (
                 f32::from(rect.origin.x),
                 f32::from(rect.origin.y),
@@ -795,7 +874,15 @@ impl Render for SpreadWindow {
                 page_info,
                 SharedString::from(mode_label),
             ))
-            .child(canvas(self, window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .child(canvas(self, window, cx))
+                    .child(side_panel(self, cx)),
+            )
             .child(toolbar(self, cx))
             .child(footer())
     }
@@ -862,32 +949,22 @@ fn canvas(
             .into_any_element();
     }
 
-    let ids: Vec<(usize, PageId)> = this
-        .current_slot()
-        .into_iter()
-        .filter_map(|i| this.page_at(i).map(|id| (i, id)))
-        .collect();
-
-    // 全ページ共通の表示スケール（原寸 = 1.0 / フィット = 基準ページ基準）
-    let scale = this.display_scale(window);
+    // タイル矩形は canvas_tiles と同一の計算（描画とマウス変換が一致する）
+    let tiles = this.canvas_tiles(window);
 
     let mut row = div()
         .relative()
-        .flex()
         .flex_1()
-        .flex_row()
         .min_h_0()
-        .gap_1()
-        .px_2()
-        .py_2()
+        .overflow_hidden()
         .on_mouse_down(MouseButton::Left, cx.listener(SpreadWindow::canvas_mouse_down))
         .on_mouse_up(MouseButton::Left, cx.listener(SpreadWindow::canvas_mouse_up))
         .on_mouse_move(cx.listener(SpreadWindow::canvas_mouse_move));
-    for (index, id) in ids {
-        let image = this.page_image(id).unwrap();
-        let (img_w, img_h) = this.page_render_dims(id);
+    for (index, rect) in tiles {
+        let Some(id) = this.page_at(index) else { continue };
+        let Some(image) = this.page_image(id) else { continue };
         let selected = this.selected == Some(index);
-        row = row.child(page_tile(index, image, selected, scale, img_w, img_h));
+        row = row.child(page_tile(index, rect, image, selected));
     }
 
     // トリミング中の範囲表示（キャンバス座標系）
@@ -914,43 +991,187 @@ fn crop_overlay(drag: &DragState) -> impl IntoElement {
         .bg(rgba(0x4f9cf933))
 }
 
-/// 1 ページ分のタイル。画像は共通スケール（scale × ピクセル寸法）で中央に表示し、
-/// タイルからはみ出す分はクリップする。selected のときアクセント色の枠線でハイライトする。
+/// 1 ページ分のタイル。矩形は canvas_tiles が算出した内容サイズ（共通スケール × ピクセル寸法）
+/// の通りに絶対配置し、画像はタイル全体に描画する。selected のときアクセント色の枠を重ねる。
 fn page_tile(
     page_index: usize,
+    rect: Bounds<Pixels>,
     image: Arc<RenderImage>,
     selected: bool,
-    scale: f32,
-    img_w: u32,
-    img_h: u32,
 ) -> impl IntoElement {
-    let w = (img_w as f32 * scale).max(1.0);
-    let h = (img_h as f32 * scale).max(1.0);
-    div()
-        .flex_1()
-        .min_w_0()
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(rgb(BG_CANVAS))
+    let w = f32::from(rect.size.width);
+    let h = f32::from(rect.size.height);
+    let mut tile = div()
+        .absolute()
+        .left(px(f32::from(rect.origin.x)))
+        .top(px(f32::from(rect.origin.y)))
+        .w(px(w))
+        .h(px(h))
         .rounded_sm()
         .overflow_hidden()
-        .border_2()
-        .border_color(rgb(if selected { ACCENT } else { BG_CANVAS }))
         .child(img(image).w(px(w)).h(px(h)).object_fit(ObjectFit::Fill))
         .child(
             div()
                 .absolute()
-                .bottom(px(6.0))
-                .right(px(10.0))
+                .bottom(px(4.0))
+                .right(px(4.0))
                 .px_1_5()
                 .rounded_sm()
                 .bg(rgba(0x00000099))
                 .text_xs()
                 .text_color(rgb(0xffffff))
                 .child(format!("{}", page_index + 1)),
+        );
+    if selected {
+        tile = tile.child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .right(px(0.0))
+                .bottom(px(0.0))
+                .border_2()
+                .border_color(rgb(ACCENT)),
+        );
+    }
+    tile
+}
+
+/// 枠内に収まる縦横比維持の表示サイズ（拡大はしない）
+fn fit_dims(iw: u32, ih: u32, max_w: f32, max_h: f32) -> (f32, f32) {
+    let scale = (max_w / iw.max(1) as f32)
+        .min(max_h / ih.max(1) as f32)
+        .min(1.0);
+    ((iw as f32 * scale).max(1.0), (ih as f32 * scale).max(1.0))
+}
+
+/// 右サイドパネル: 上に寸法最大ページ（フィット自動基準と同じく縦最大）の大きめタイル、
+/// 下に全ページのサムネイル一覧。クリックで該当ページへ移動する。
+fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let count = this.page_count();
+    let mut panel = div()
+        .w(px(PANEL_W))
+        .flex()
+        .flex_col()
+        .bg(rgb(BG_PANEL))
+        .border_l_1()
+        .border_color(rgb(0x000000))
+        .child(
+            div()
+                .px_2()
+                .pt_2()
+                .pb_1()
+                .text_xs()
+                .text_color(rgb(FG_DIM))
+                .child("最大ページ"),
+        );
+
+    if count == 0 {
+        return panel
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(FG_DIM))
+                    .child("画像なし"),
+            )
+            .into_any_element();
+    }
+
+    // 寸法最大ページを大きめのタイルで表示（クリックで移動）
+    let biggest = this.tallest_page_index();
+    if let Some(id) = this.page_at(biggest)
+        && let Some(thumb) = this.page_thumb(id)
+    {
+        let (iw, ih) = this.page_render_dims(id);
+        let (tw, th) = fit_dims(iw, ih, PANEL_W - 28.0, 170.0);
+        panel = panel.child(
+            div()
+                .id("panel-big")
+                .mx_2()
+                .my_1()
+                .p_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_1()
+                .rounded_sm()
+                .bg(rgb(BG_CANVAS))
+                .on_click(cx.listener(move |this, _ev, _w, cx| this.jump_to(biggest, cx)))
+                .child(img(thumb).w(px(tw)).h(px(th)).object_fit(ObjectFit::Fill))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FG))
+                        .child(format!("p.{}（縦最大）", biggest + 1)),
+                ),
+        );
+    }
+
+    // 全ページのサムネイル一覧（スクロール可能）
+    let mut list = div()
+        .id("panel-list")
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_1()
+        .pb_1()
+        .overflow_y_scroll()
+        .scrollbar_width(px(6.0));
+    let current_slot = this.current_slot();
+    for i in 0..count {
+        let Some(id) = this.page_at(i) else { continue };
+        let current = current_slot.contains(&i);
+        let label = SharedString::from(format!("p.{}", i + 1));
+
+        let mut thumb_box = div()
+            .w(px(THUMB_BOX_W))
+            .h(px(THUMB_BOX_H))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_sm()
+            .bg(rgb(0x00000033))
+            .overflow_hidden();
+        if let Some(thumb) = this.page_thumb(id) {
+            let (iw, ih) = this.page_render_dims(id);
+            let (tw, th) = fit_dims(iw, ih, THUMB_BOX_W, THUMB_BOX_H);
+            thumb_box = thumb_box
+                .child(img(thumb).w(px(tw)).h(px(th)).object_fit(ObjectFit::Fill));
+        }
+
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("thumb-{}", i)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_1()
+                .py_1()
+                .rounded_sm()
+                .bg(rgb(if current { 0x2f4055 } else { BG_CANVAS }))
+                .on_click(cx.listener(move |this, _ev, _w, cx| this.jump_to(i, cx)))
+                .child(thumb_box)
+                .child(div().text_xs().text_color(rgb(FG)).child(label)),
+        );
+    }
+
+    panel = panel
+        .child(
+            div()
+                .px_2()
+                .pt_1()
+                .pb_1()
+                .text_xs()
+                .text_color(rgb(FG_DIM))
+                .child("全ページ"),
         )
+        .child(list);
+    panel.into_any_element()
 }
 
 /// 下バー: キー操作一覧
@@ -969,7 +1190,7 @@ fn footer() -> impl IntoElement {
             div()
                 .text_xs()
                 .text_color(rgb(FG_DIM))
-                .child("←/→・PgUp/PgDn・Space: ページ | V: 見開き/単ページ | U/Shift+U: undo/redo | Ctrl+Q: 終了"),
+                .child("←/→・PgUp/PgDn・Space: ページ | V: 見開き/単ページ | S: 単独表示 | F: フィット/原寸 | U/Shift+U: undo/redo | Ctrl+Q: 終了"),
         )
         .child(div().text_xs().text_color(rgb(FG_DIM)).child("GPUI"))
 }
@@ -1062,6 +1283,7 @@ fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         Tool::Level,
         Tool::Denoise,
         Tool::SpotRemove,
+        Tool::Resize,
     ] {
         group = group.child(tool_button(
             tool.id(),
@@ -1141,10 +1363,28 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     .child("ページ上をドラッグして範囲指定（リリースで適用）"),
             );
         }
+        Tool::Resize => {
+            row = row
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("幅"))
+                .child(stepper("rz-w-m100", "−100", ParamNudge::ResizeW(-100), cx))
+                .child(stepper("rz-w-m10", "−10", ParamNudge::ResizeW(-10), cx))
+                .child(param_value(format!("{}", this.params.resize_w)))
+                .child(stepper("rz-w-p10", "+10", ParamNudge::ResizeW(10), cx))
+                .child(stepper("rz-w-p100", "+100", ParamNudge::ResizeW(100), cx))
+                .child(div().w(px(12.0)))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("高さ"))
+                .child(stepper("rz-h-m100", "−100", ParamNudge::ResizeH(-100), cx))
+                .child(stepper("rz-h-m10", "−10", ParamNudge::ResizeH(-10), cx))
+                .child(param_value(format!("{}", this.params.resize_h)))
+                .child(stepper("rz-h-p10", "+10", ParamNudge::ResizeH(10), cx))
+                .child(stepper("rz-h-p100", "+100", ParamNudge::ResizeH(100), cx))
+                .child(div().w(px(8.0)))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("px"));
+        }
         Tool::Rotate => {}
     }
 
-    if matches!(this.tool, Tool::Deskew | Tool::Level | Tool::Denoise) {
+    if matches!(this.tool, Tool::Deskew | Tool::Level | Tool::Denoise | Tool::Resize) {
         row = row.child(tool_button("apply", "適用", true, cx, |this, _ev, _w, cx| {
             this.apply_param_tool(cx);
         }));
