@@ -10,7 +10,7 @@
 set -euo pipefail
 
 TRIPLE=x86_64-pc-windows-msvc
-BIN=app                      # crates/app の package 名（= 生成される exe 名）に合わせて変更
+BIN=mihiraki                # crates/app の [[bin]] 名（= 生成される exe 名）に合わせて変更
 MODE=${1:-debug}
 
 if ! command -v cargo-xwin >/dev/null 2>&1; then

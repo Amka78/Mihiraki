@@ -10,3 +10,8 @@ model = { path = "../model" }
 
 [build-dependencies]
 embed-manifest = "1.5"
+
+# 生成される exe 名（crate 名 app のままにせずアプリ名で届ける）
+[[bin]]
+name = "mihiraki"
+path = "src/main.rs"

@@ -944,7 +944,7 @@ fn canvas(
                     .text_sm()
                     .text_color(rgb(FG_DIM))
                     .text_center()
-                    .child("画像ファイルまたはディレクトリを引数で指定してください\n例: spread.exe C:\\books\\manga\\"),
+                    .child("画像ファイルまたはディレクトリを引数で指定してください\n例: mihiraki.exe C:\\books\\manga\\"),
             )
             .into_any_element();
     }
@@ -1672,7 +1672,7 @@ fn main() {
         match cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Spread".into()),
+                    title: Some("Mihiraki".into()),
                     ..Default::default()
                 }),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

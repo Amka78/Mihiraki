@@ -28,7 +28,7 @@ set "LINUX_DIR=/home/amka78/private/spread"
 
 set "TRIPLE=x86_64-pc-windows-msvc"
 
-set "BIN=app"
+set "BIN=mihiraki"
 
 set "CARGO_FLAGS="
 
