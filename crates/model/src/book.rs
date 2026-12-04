@@ -16,6 +16,9 @@ pub struct Page {
     #[serde(skip)]
     source: DynamicImage,
     history: EditHistory,
+    /// 見開き表示で単独ページとして扱うか（表紙・挿絵の 1 枚差しなど）
+    #[serde(default)]
+    single_display: bool,
 }
 
 impl Page {
@@ -24,11 +27,21 @@ impl Page {
             id,
             source,
             history: EditHistory::new(),
+            single_display: false,
         }
     }
 
     pub fn id(&self) -> PageId {
         self.id
+    }
+
+    /// 見開き表示で単独ページ（1 枚スロット）として扱うか
+    pub fn is_single_display(&self) -> bool {
+        self.single_display
+    }
+
+    pub fn set_single_display(&mut self, single: bool) {
+        self.single_display = single;
     }
 
     pub fn apply(&mut self, op: EditOp) {
@@ -243,5 +256,16 @@ mod tests {
         book.apply_op(id, EditOp::Denoise { strength: 1 });
         let _ = book.render_page(id);
         assert_eq!(*book.page(id).unwrap().source(), source_before);
+    }
+
+    #[test]
+    fn single_display_flag_defaults_false_and_toggles() {
+        let mut book = Book::new("テスト");
+        let id = book.add_page(page_img(2, 2, [0, 0, 0]));
+        assert!(!book.page(id).unwrap().is_single_display());
+        book.page_mut(id).unwrap().set_single_display(true);
+        assert!(book.page(id).unwrap().is_single_display());
+        book.page_mut(id).unwrap().set_single_display(false);
+        assert!(!book.page(id).unwrap().is_single_display());
     }
 }
