@@ -15,6 +15,9 @@ pub struct Page {
     id: PageId,
     #[serde(skip)]
     source: DynamicImage,
+    /// 読み込み元の画像バイト列（保存時の無劣化書き出し用）。無ければフォールバックで再エンコードする。
+    #[serde(skip)]
+    source_bytes: Option<Vec<u8>>,
     history: EditHistory,
     /// 見開き表示で単独ページとして扱うか（表紙・挿絵の 1 枚差しなど）
     #[serde(default)]
@@ -26,6 +29,18 @@ impl Page {
         Self {
             id,
             source,
+            source_bytes: None,
+            history: EditHistory::new(),
+            single_display: false,
+        }
+    }
+
+    /// 読み込み元の画像バイト列を添えて生成する（保存時に無劣化で書き出すため）。
+    pub fn with_bytes(id: PageId, source: DynamicImage, source_bytes: Vec<u8>) -> Self {
+        Self {
+            id,
+            source,
+            source_bytes: Some(source_bytes),
             history: EditHistory::new(),
             single_display: false,
         }
@@ -35,6 +50,11 @@ impl Page {
         self.id
     }
 
+    /// 読み込み元の画像バイト列（プロジェクト保存時にそのまま使う）。
+    pub fn source_bytes(&self) -> Option<&[u8]> {
+        self.source_bytes.as_deref()
+    }
+
     /// 見開き表示で単独ページ（1 枚スロット）として扱うか
     pub fn is_single_display(&self) -> bool {
         self.single_display
@@ -42,6 +62,11 @@ impl Page {
 
     pub fn set_single_display(&mut self, single: bool) {
         self.single_display = single;
+    }
+
+    /// プロジェクト復元用: 保存済みの履歴（head 位置含む）をそのまま戻す。
+    pub fn set_history(&mut self, history: EditHistory) {
+        self.history = history;
     }
 
     pub fn apply(&mut self, op: EditOp) {
@@ -115,6 +140,14 @@ impl Book {
         let id = PageId(self.next_page_id);
         self.next_page_id += 1;
         self.pages.push(Page::new(id, source));
+        id
+    }
+
+    /// 元バイト列付きでページを追加する（ファイル読み込み用）。
+    pub fn add_page_with_bytes(&mut self, source: DynamicImage, source_bytes: Vec<u8>) -> PageId {
+        let id = PageId(self.next_page_id);
+        self.next_page_id += 1;
+        self.pages.push(Page::with_bytes(id, source, source_bytes));
         id
     }
 
