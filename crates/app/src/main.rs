@@ -4,7 +4,6 @@
 //! ディレクトリを渡すと直下の画像を自然順でページとして取り込む。
 
 use std::{
-    cmp::Ordering,
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,13 +11,15 @@ use std::{
 
 use gpui::{
     actions, div, img, App, Application, Bounds, ClickEvent, Context, FocusHandle, Focusable,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Point,
-    Pixels, Render, RenderImage, SharedString, TitlebarOptions, Window, WindowBounds,
+    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    Point, Pixels, Render, RenderImage, SharedString, TitlebarOptions, Window, WindowBounds,
     WindowOptions, prelude::*, px, rgb, rgba, size,
 };
 use model::book::{Book, PageId};
 use model::export::{ExportFormat, ExportImageFormat, ExportOptions, export_book};
+use model::load::{load_book_from, load_book_from_args};
 use model::ops::EditOp;
+use model::project::{ViewState, is_project_file, load_project, save_project};
 
 actions!(
     spread,
@@ -154,6 +155,8 @@ const TOOLBAR_R1_H: f32 = 34.0;
 const TOOLBAR_PARAM_H: f32 = 30.0;
 /// 書き出し行の高さ
 const TOOLBAR_EXPORT_H: f32 = 30.0;
+/// 開くパネルの高さ
+const TOOLBAR_OPEN_H: f32 = 30.0;
 const CANVAS_PAD: f32 = 8.0;
 const TILE_GAP: f32 = 4.0;
 /// 右サイドパネル（ページ一覧）の幅
@@ -201,6 +204,15 @@ struct SpreadWindow {
     export_outcome: ExportOutcome,
     /// 読み込み元ディレクトリ（書き出し先の基準）
     source_dir: Option<PathBuf>,
+    /// 現在のプロジェクトファイル（.miho）。None なら未保存。
+    current_project: Option<PathBuf>,
+    /// 「開く」パネル表示中か
+    open_panel: bool,
+    /// 開くパネルのパス入力。true の間はキー入力がここへ流れる。
+    path_input: String,
+    path_input_active: bool,
+    /// 最近開いたパス（表示用・先頭が最新、最大 4 件）
+    recent: Vec<PathBuf>,
 }
 
 /// 書き出し行の表示。
@@ -216,7 +228,7 @@ enum ExportOutcome {
 impl SpreadWindow {
     fn new(focus_handle: FocusHandle, args: &[String]) -> Self {
         let args: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
-        // 書き出し先の基準: 最初のディレクトリ引数、なければ先頭ファイルのあるディレクトリ
+        // 読み込み元ディレクトリ（書き出し先の基準）: 最初のディレクトリ引数、なければ先頭ファイルの親
         let source_dir = args.iter().find_map(|p| {
             if p.is_dir() {
                 Some(p.clone())
@@ -224,11 +236,27 @@ impl SpreadWindow {
                 p.parent().map(|d| d.to_path_buf())
             }
         });
-        let (book, title) = load_book(&args);
+        let (book, title) = match load_book_from_args(&args) {
+            Ok(book) => {
+                let title = book.title().to_string();
+                (book, title)
+            }
+            Err(e) => {
+                eprintln!("[spread] 読み込み失敗: {e}");
+                (Book::new("Book"), "Book".to_string())
+            }
+        };
+        let current_project = args.first().filter(|p| is_project_file(p)).cloned();
+        let mut recent: Vec<PathBuf> = Vec::new();
+        if let Some(p) = current_project.clone() {
+            recent.push(p);
+        } else if let Some(d) = source_dir.clone() {
+            recent.push(d);
+        }
         Self {
             focus_handle,
             book,
-            title,
+            title: SharedString::from(title),
             mode: ViewMode::Spread,
             offset: 0,
             images: HashMap::new(),
@@ -246,6 +274,11 @@ impl SpreadWindow {
             export_image_format: ExportImageFormat::Jpeg,
             export_outcome: ExportOutcome::Idle,
             source_dir,
+            current_project,
+            open_panel: false,
+            path_input: String::new(),
+            path_input_active: false,
+            recent,
         }
     }
 
@@ -645,11 +678,12 @@ impl SpreadWindow {
 
     // ---- キャンバス（マウス）操作 ----
 
-    /// ツールバー領域の合計高さ（パラメータ行の有無で変わる）
+    /// ツールバー領域の合計高さ（パラメータ行 / 開くパネルの有無で変わる）
     fn toolbar_height(&self) -> f32 {
         TOOLBAR_R1_H
             + TOOLBAR_EXPORT_H
             + if self.tool.has_params() { TOOLBAR_PARAM_H } else { 0.0 }
+            + if self.open_panel { TOOLBAR_OPEN_H } else { 0.0 }
     }
 
     /// キャンバス領域（ウィンドウ座標）。描画とマウス座標変換で共用。
@@ -846,29 +880,209 @@ impl SpreadWindow {
         };
     }
 
+    // ---- 開く / 保存 ----
+
+    /// パスを 1 冊の本として開く（ディレクトリ / 画像 / .cbz / .epub / .miho 自動判別）。
+    /// .miho は複数可: 本と表示状態を復元する。成功時 true。
+    fn open_path(&mut self, path: &Path) -> bool {
+        if is_project_file(path) {
+            return match load_project(path) {
+                Ok((book, view)) => {
+                    self.book = book;
+                    self.title = SharedString::from(self.book.title().to_string());
+                    self.source_dir = path.parent().map(|d| d.to_path_buf());
+                    self.current_project = Some(path.to_path_buf());
+                    self.apply_view(view.as_ref());
+                    let message = format!("p.1〜{} を復元: {}", self.page_count(), path.display());
+                    self.reset_after_open(path, &message);
+                    true
+                }
+                Err(e) => {
+                    self.status = Some(format!("プロジェクトを開けません: {e}"));
+                    false
+                }
+            };
+        }
+        match load_book_from(path) {
+            Ok(book) => {
+                self.book = book;
+                self.title = SharedString::from(self.book.title().to_string());
+                self.current_project = None;
+                self.source_dir = if path.is_dir() {
+                    Some(path.to_path_buf())
+                } else {
+                    path.parent().map(|d| d.to_path_buf())
+                };
+                self.mode = ViewMode::Spread;
+                self.fit_mode = ImageFitMode::FitWindow;
+                self.fit_basis = None;
+                self.offset = 0;
+                let message = format!("p.1〜{} を読み込み: {}", self.page_count(), path.display());
+                self.reset_after_open(path, &message);
+                true
+            }
+            Err(e) => {
+                self.status = Some(format!("開けません: {e}"));
+                false
+            }
+        }
+    }
+
+    /// 開いた直後の状態リセット（キャッシュ・選択・履歴表示・最近の一覧）。
+    fn reset_after_open(&mut self, path: &Path, message: &str) {
+        self.images.clear();
+        self.render_dims.clear();
+        self.thumbs.clear();
+        self.selected = None;
+        self.drag = None;
+        self.scope = ApplyScope::Visible;
+        self.tool = Tool::Rotate;
+        self.params = ParamState::default();
+        self.export_outcome = ExportOutcome::Idle;
+        let slots = self.slot_count();
+        self.offset = self.offset.min(slots.saturating_sub(1));
+        self.status = Some(message.to_string());
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(4);
+    }
+
+    /// 保存された表示状態を適用する（ページ数が変わっていても安全に収める）。
+    fn apply_view(&mut self, view: Option<&ViewState>) {
+        self.mode = ViewMode::Spread;
+        self.fit_mode = ImageFitMode::FitWindow;
+        self.fit_basis = None;
+        self.offset = 0;
+        if let Some(v) = view {
+            if v.mode == "Single" {
+                self.mode = ViewMode::Single;
+            }
+            if v.fit == "ActualSize" {
+                self.fit_mode = ImageFitMode::ActualSize;
+            }
+            let slots = self.slot_count();
+            self.offset = v.offset.min(slots.saturating_sub(1));
+            self.fit_basis = v.basis.filter(|&b| b < self.page_count());
+        }
+    }
+
+    /// 保存先: 既存プロジェクトなら同じ場所、未保存なら読み込み元の隣に <title>_mihiraki.miho。
+    fn save_path(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.current_project {
+            return Some(p.clone());
+        }
+        let dir = self.source_dir.as_ref()?;
+        Some(dir.join(format!(
+            "{}_mihiraki.miho",
+            sanitize_file_name(self.title.as_ref())
+        )))
+    }
+
+    /// 現在の本と表示状態を .miho に保存する。
+    fn do_save(&mut self) {
+        let view = ViewState {
+            mode: match self.mode {
+                ViewMode::Spread => "Spread".to_string(),
+                ViewMode::Single => "Single".to_string(),
+            },
+            offset: self.offset,
+            fit: match self.fit_mode {
+                ImageFitMode::FitWindow => "FitWindow".to_string(),
+                ImageFitMode::ActualSize => "ActualSize".to_string(),
+            },
+            basis: self.fit_basis,
+        };
+        let Some(path) = self.save_path() else {
+            self.status = Some("保存先が決まりません（本を読み込んでください）".to_string());
+            return;
+        };
+        match save_project(&self.book, Some(&view), &path) {
+            Ok(()) => {
+                self.current_project = Some(path.clone());
+                self.status = Some(format!("保存しました: {}", path.display()));
+            }
+            Err(e) => self.status = Some(format!("保存に失敗: {e}")),
+        }
+    }
+
+    /// 開くパネルのパス入力に対するキー処理（アクティブ中のみ呼ばれる）。
+    fn handle_path_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        cx.stop_propagation();
+        match key {
+            "escape" => {
+                self.path_input.clear();
+                self.path_input_active = false;
+                self.open_panel = false;
+            }
+            "enter" => {
+                self.path_input_active = false;
+                let p = PathBuf::from(self.path_input.trim());
+                if !p.as_os_str().is_empty() {
+                    self.open_path(&p);
+                    self.path_input.clear();
+                }
+            }
+            "backspace" => {
+                self.path_input.pop();
+            }
+            _ if ev.keystroke.modifiers.control && key == "v" => {
+                // 貼り付け（日本語 IME 相当の入力は GPUI 0.2.2 に無いため、貼り付けで補う）
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(text) = item.text()
+                {
+                    self.path_input.push_str(&text);
+                }
+            }
+            _ if ev.keystroke.modifiers.control => {}
+            _ => {
+                if key.chars().count() == 1 && !ev.keystroke.modifiers.alt {
+                    self.path_input.push_str(key);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     // ---- アクションハンドラ ----
+    // パス入力中はキーバインドを無効化する（入力が優先）
 
     fn next_page(&mut self, _: &NextPage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_input_active {
+            return;
+        }
         self.next();
         cx.notify();
     }
 
     fn prev_page(&mut self, _: &PrevPage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_input_active {
+            return;
+        }
         self.prev();
         cx.notify();
     }
 
     fn toggle_view(&mut self, _: &ToggleView, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_input_active {
+            return;
+        }
         self.toggle_mode();
         cx.notify();
     }
 
     fn toggle_single_page(&mut self, _: &ToggleSingle, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_input_active {
+            return;
+        }
         self.toggle_single_selected();
         cx.notify();
     }
 
     fn toggle_fit_mode(&mut self, _: &ToggleFitMode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_input_active {
+            return;
+        }
         self.fit_mode = if self.fit_mode == ImageFitMode::FitWindow {
             self.status = Some("表示: 原寸大（共通スケールなし）".to_string());
             ImageFitMode::ActualSize
@@ -880,21 +1094,33 @@ impl SpreadWindow {
     }
 
     fn rotate_right(&mut self, _: &RotateRight, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_input_active {
+            return;
+        }
         self.apply_scoped(EditOp::Rotate { quarter_turns: 1 });
         cx.notify();
     }
 
     fn rotate_left(&mut self, _: &RotateLeft, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_input_active {
+            return;
+        }
         self.apply_scoped(EditOp::Rotate { quarter_turns: -1 });
         cx.notify();
     }
 
     fn undo_page(&mut self, _: &UndoPage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_input_active {
+            return;
+        }
         self.undo_visible();
         cx.notify();
     }
 
     fn redo_page(&mut self, _: &RedoPage, _: &mut Window, cx: &mut Context<Self>) {
+        if self.path_input_active {
+            return;
+        }
         self.redo_visible();
         cx.notify();
     }
@@ -941,11 +1167,20 @@ impl Render for SpreadWindow {
             .on_action(cx.listener(Self::redo_page))
             .on_action(cx.listener(Self::toggle_single_page))
             .on_action(cx.listener(Self::toggle_fit_mode))
-            .child(header(
-                self.title.clone(),
-                page_info,
-                SharedString::from(mode_label),
-            ))
+            // Explorer からのドラッグ&ドロップ（ディレクトリ・画像・.cbz/.epub/.miho）を開く
+            .on_drop::<Vec<PathBuf>>(cx.listener(|this, paths: &Vec<PathBuf>, _w, cx| {
+                if let Some(first) = paths.first() {
+                    this.open_path(first);
+                }
+                cx.notify();
+            }))
+            // 開くパネルのパス入力（アクティブ中のみ処理、キーバインドへの伝播も止める）
+            .on_key_down(cx.listener(|this, ev, _w, cx| {
+                if this.path_input_active {
+                    this.handle_path_key(ev, cx);
+                }
+            }))
+            .child(header(self.title.clone(), page_info, SharedString::from(mode_label), cx))
             .child(
                 div()
                     .flex()
@@ -960,11 +1195,12 @@ impl Render for SpreadWindow {
     }
 }
 
-/// 上バー: タイトル | ページ情報・モード
+/// 上バー: タイトル | ページ情報・モード（+ 開く / 保存）
 fn header(
     title: SharedString,
     page_info: SharedString,
     mode_label: SharedString,
+    cx: &mut Context<SpreadWindow>,
 ) -> impl IntoElement {
     div()
         .flex()
@@ -992,12 +1228,31 @@ fn header(
                 .items_center()
                 .gap_3()
                 .child(div().text_sm().text_color(rgb(ACCENT)).child(page_info))
-                .child(div().text_xs().text_color(rgb(FG_DIM)).child(mode_label)),
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child(mode_label))
+                .child(div().w(px(6.0)))
+                .child(tool_button(
+                    "open-btn",
+                    "開く",
+                    false,
+                    cx,
+                    |this, _ev, _w, cx| {
+                        this.open_panel = !this.open_panel;
+                        if this.open_panel {
+                            this.path_input_active = false;
+                        }
+                        cx.notify();
+                    },
+                ))
+                .child(tool_button("save-btn", "保存", false, cx, |this, _ev, _w, cx| {
+                    this.do_save();
+                    cx.notify();
+                })),
         )
 }
 
 /// 中央: ページ表示領域（見開き 2 枚 or 単ページ 1 枚、各ページに番号バッジ）。
 /// クリック/ドラッグは選択中ツールに応じて処理する（トリミング・スポット除去）。
+/// OS からのドラッグ中はドロップヒントを重ねる。
 fn canvas(
     this: &mut SpreadWindow,
     window: &mut Window,
@@ -1579,7 +1834,111 @@ fn toolbar(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Into
         bar = bar.child(param_row(this, cx));
     }
     bar = bar.child(export_row(this, cx));
+    if this.open_panel {
+        bar = bar.child(open_row(this, cx));
+    }
     bar.into_any_element()
+}
+
+/// 開くパネル: パス入力欄 + 最近開いた本 + ヒント。
+fn open_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .h(px(TOOLBAR_OPEN_H))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("パス"))
+        .child(path_field(this, cx))
+        .child(tool_button("open-go", "開く", true, cx, |this, _ev, _w, cx| {
+            let p = PathBuf::from(this.path_input.trim());
+            if !p.as_os_str().is_empty() {
+                this.open_path(&p);
+                this.path_input.clear();
+            }
+            this.path_input_active = false;
+            cx.notify();
+        }));
+
+    if !this.recent.is_empty() {
+        row = row
+            .child(div().w(px(8.0)))
+            .child(div().text_xs().text_color(rgb(FG_DIM)).child("最近"));
+        for (i, path) in this.recent.clone().iter().enumerate() {
+            let label = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let path = path.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("recent-{i}")))
+                    .flex()
+                    .items_center()
+                    .h(px(22.0))
+                    .px_2()
+                    .rounded_sm()
+                    .bg(rgb(BG_CANVAS))
+                    .text_xs()
+                    .text_color(rgb(FG))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.open_path(&path);
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+    }
+
+    row = row
+        .child(div().flex_1())
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(FG_DIM))
+                .child("フォルダ・.cbz/.epub/.miho をドロップ、またはエンターで開く"),
+        );
+    row.into_any_element()
+}
+
+/// パス入力欄。クリックでアクティブ化（以後のキー入力がここへ流れる）。
+fn path_field(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let active = this.path_input_active;
+    let text = this.path_input.clone();
+    let hint = if active {
+        "パスを入力（エンターで開く / Esc で閉じる）"
+    } else {
+        "クリックしてパス入力（ドロップでも開けます）"
+    };
+    div()
+        .id("path-field")
+        .flex()
+        .items_center()
+        .h(px(22.0))
+        .w(px(340.0))
+        .px_2()
+        .rounded_sm()
+        .bg(rgb(if active { 0x2a2f3a } else { BG_CANVAS }))
+        .border_1()
+        .border_color(rgb(if active { ACCENT } else { 0x000000 }))
+        .on_click(cx.listener(|this, _ev, _w, cx| {
+            this.path_input_active = true;
+            cx.notify();
+        }))
+        .child(if text.is_empty() {
+            div()
+                .text_xs()
+                .text_color(rgb(FG_DIM))
+                .child(hint)
+                .into_any_element()
+        } else {
+            div()
+                .text_xs()
+                .text_color(rgb(FG))
+                .child(text)
+                .into_any_element()
+        })
 }
 
 /// 書き出し行: 形式（CBZ/EPUB）と画像形式（JPEG/PNG/WEBP）の選択 + 書き出し実行。
@@ -1678,49 +2037,6 @@ fn to_render_image(image: &image::DynamicImage) -> RenderImage {
     RenderImage::new(vec![image::Frame::new(data)])
 }
 
-// ---- 本の読み込み ----
-
-fn load_book(args: &[PathBuf]) -> (Book, SharedString) {
-    let mut files: Vec<PathBuf> = Vec::new();
-    for arg in args {
-        if arg.is_dir() {
-            match std::fs::read_dir(arg) {
-                Ok(entries) => files.extend(entries.filter_map(|e| e.ok()).map(|e| e.path())),
-                Err(e) => eprintln!("[spread] ディレクトリを読めません: {} ({e})", arg.display()),
-            }
-        } else {
-            files.push(arg.clone());
-        }
-    }
-    files.retain(|p| is_image_file(p));
-    files.sort_by(|a, b| {
-        natural_cmp(
-            a.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-            b.file_name().and_then(|n| n.to_str()).unwrap_or(""),
-        )
-    });
-
-    let title = args
-        .first()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Book".to_string());
-
-    let mut book = Book::new(title.clone());
-    for path in &files {
-        match image::open(path) {
-            Ok(img) => {
-                book.add_page(img);
-            }
-            Err(e) => eprintln!("[spread] 画像を開けません: {} ({e})", path.display()),
-        }
-    }
-    if files.is_empty() && !args.is_empty() {
-        eprintln!("[spread] 画像が見つかりませんでした");
-    }
-    (book, title.into())
-}
-
 /// ファイル名として使えない文字を _ に置換する（Windows の予約文字）。
 fn sanitize_file_name(name: &str) -> String {
     name.chars()
@@ -1732,64 +2048,6 @@ fn sanitize_file_name(name: &str) -> String {
             }
         })
         .collect()
-}
-
-fn is_image_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .is_some_and(|ext| {
-            matches!(
-                ext.as_str(),
-                "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" | "tif" | "tiff"
-            )
-        })
-}
-
-/// 自然順比較: 連続する数字を桁数→数値で比較する（page10 > page2 になる）。
-fn natural_cmp(a: &str, b: &str) -> Ordering {
-    fn take_digits(it: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
-        let mut digits = String::new();
-        while let Some(&c) = it.peek() {
-            if c.is_ascii_digit() {
-                digits.push(c);
-                it.next();
-            } else {
-                break;
-            }
-        }
-        digits
-    }
-
-    let mut ia = a.chars().peekable();
-    let mut ib = b.chars().peekable();
-    loop {
-        match (ia.peek(), ib.peek()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(da), Some(db)) if da.is_ascii_digit() && db.is_ascii_digit() => {
-                let na = take_digits(&mut ia);
-                let nb = take_digits(&mut ib);
-                let (sa, sb) = (na.trim_start_matches('0'), nb.trim_start_matches('0'));
-                match sa.len().cmp(&sb.len()) {
-                    Ordering::Equal => match sa.cmp(sb) {
-                        Ordering::Equal => {} // "01" vs "1" などは次の文字へ
-                        other => return other,
-                    },
-                    other => return other,
-                }
-            }
-            (Some(ca), Some(cb)) => {
-                match ca.cmp(cb) {
-                    Ordering::Equal => {}
-                    other => return other,
-                }
-                ia.next();
-                ib.next();
-            }
-        }
-    }
 }
 
 /// 起動デバッグ用の簡易ログ（本番では無効・後で削除する）。
