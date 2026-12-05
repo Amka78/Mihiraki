@@ -7,3 +7,7 @@ edition = "2024"
 image = "0.25"
 imageproc = "0.25"
 serde = { version = "1", features = ["derive"] }
+zip = "2"
+
+[dev-dependencies]
+tempfile = "3"

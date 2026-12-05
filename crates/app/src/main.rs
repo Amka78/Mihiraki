@@ -17,6 +17,7 @@ use gpui::{
     WindowOptions, prelude::*, px, rgb, rgba, size,
 };
 use model::book::{Book, PageId};
+use model::export::{ExportFormat, ExportImageFormat, ExportOptions, export_book};
 use model::ops::EditOp;
 
 actions!(
@@ -151,6 +152,8 @@ const HEADER_H: f32 = 44.0;
 const FOOTER_H: f32 = 30.0;
 const TOOLBAR_R1_H: f32 = 34.0;
 const TOOLBAR_PARAM_H: f32 = 30.0;
+/// 書き出し行の高さ
+const TOOLBAR_EXPORT_H: f32 = 30.0;
 const CANVAS_PAD: f32 = 8.0;
 const TILE_GAP: f32 = 4.0;
 /// 右サイドパネル（ページ一覧）の幅
@@ -190,11 +193,37 @@ struct SpreadWindow {
     fit_basis: Option<usize>,
     /// 直前の操作結果の表示メッセージ
     status: Option<String>,
+    /// 書き出しのコンテナ形式
+    export_format: ExportFormat,
+    /// 書き出しページ画像のエンコード形式
+    export_image_format: ExportImageFormat,
+    /// 書き出し行の表示内容
+    export_outcome: ExportOutcome,
+    /// 読み込み元ディレクトリ（書き出し先の基準）
+    source_dir: Option<PathBuf>,
+}
+
+/// 書き出し行の表示。
+enum ExportOutcome {
+    /// 未実行。既定の出力先を薄色で表示する。
+    Idle,
+    /// 成功。書き出した先の絶対パスを表示。
+    Ok(String),
+    /// 失敗。理由を表示。
+    Err(String),
 }
 
 impl SpreadWindow {
     fn new(focus_handle: FocusHandle, args: &[String]) -> Self {
         let args: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
+        // 書き出し先の基準: 最初のディレクトリ引数、なければ先頭ファイルのあるディレクトリ
+        let source_dir = args.iter().find_map(|p| {
+            if p.is_dir() {
+                Some(p.clone())
+            } else {
+                p.parent().map(|d| d.to_path_buf())
+            }
+        });
         let (book, title) = load_book(&args);
         Self {
             focus_handle,
@@ -213,6 +242,10 @@ impl SpreadWindow {
             fit_mode: ImageFitMode::FitWindow,
             fit_basis: None,
             status: None,
+            export_format: ExportFormat::Cbz,
+            export_image_format: ExportImageFormat::Jpeg,
+            export_outcome: ExportOutcome::Idle,
+            source_dir,
         }
     }
 
@@ -614,7 +647,9 @@ impl SpreadWindow {
 
     /// ツールバー領域の合計高さ（パラメータ行の有無で変わる）
     fn toolbar_height(&self) -> f32 {
-        TOOLBAR_R1_H + if self.tool.has_params() { TOOLBAR_PARAM_H } else { 0.0 }
+        TOOLBAR_R1_H
+            + TOOLBAR_EXPORT_H
+            + if self.tool.has_params() { TOOLBAR_PARAM_H } else { 0.0 }
     }
 
     /// キャンバス領域（ウィンドウ座標）。描画とマウス座標変換で共用。
@@ -772,6 +807,43 @@ impl SpreadWindow {
             self.book.redo(id);
         }
         self.render_dims.clear();
+    }
+
+    // ---- 書き出し ----
+
+    /// 既定の書き出し先。読み込み元ディレクトリの隣に <title>_mihiraki.cbz|.epub を置く。
+    fn export_path(&self) -> Option<PathBuf> {
+        let dir = self.source_dir.as_ref()?;
+        let ext = match self.export_format {
+            ExportFormat::Cbz => "cbz",
+            ExportFormat::Epub => "epub",
+        };
+        Some(dir.join(format!(
+            "{}_mihiraki.{ext}",
+            sanitize_file_name(self.title.as_ref())
+        )))
+    }
+
+    /// 「書き出し」ボタン。全ページを履歴適用済みの画像として書き出す。
+    /// 書き出し中は UI がブロックされる（ページ数が多いと数秒かかる）。
+    fn do_export(&mut self) {
+        let Some(path) = self.export_path() else {
+            self.export_outcome = ExportOutcome::Err("画像を読み込んでください".to_string());
+            return;
+        };
+        if self.page_count() == 0 {
+            self.export_outcome = ExportOutcome::Err("ページがありません".to_string());
+            return;
+        }
+        let options = ExportOptions {
+            format: self.export_format,
+            image_format: self.export_image_format,
+            ..ExportOptions::default()
+        };
+        self.export_outcome = match export_book(&mut self.book, &options, &path) {
+            Ok(()) => ExportOutcome::Ok(path.display().to_string()),
+            Err(e) => ExportOutcome::Err(format!("書き出しに失敗: {e}")),
+        };
     }
 
     // ---- アクションハンドラ ----
@@ -1506,7 +1578,95 @@ fn toolbar(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Into
     if this.tool.has_params() {
         bar = bar.child(param_row(this, cx));
     }
+    bar = bar.child(export_row(this, cx));
     bar.into_any_element()
+}
+
+/// 書き出し行: 形式（CBZ/EPUB）と画像形式（JPEG/PNG/WEBP）の選択 + 書き出し実行。
+/// 結果は行内右端に表示する（ツール選択に関係なく常に見える）。
+fn export_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .h(px(TOOLBAR_EXPORT_H))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("書き出し"))
+        .child(tool_button(
+            "export-cbz",
+            "CBZ",
+            this.export_format == ExportFormat::Cbz,
+            cx,
+            |this, _ev, _w, cx| {
+                this.export_format = ExportFormat::Cbz;
+                this.export_outcome = ExportOutcome::Idle;
+                cx.notify();
+            },
+        ))
+        .child(tool_button(
+            "export-epub",
+            "EPUB",
+            this.export_format == ExportFormat::Epub,
+            cx,
+            |this, _ev, _w, cx| {
+                this.export_format = ExportFormat::Epub;
+                this.export_outcome = ExportOutcome::Idle;
+                cx.notify();
+            },
+        ))
+        .child(div().w(px(10.0)))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("画像"))
+        .child(tool_button("img-jpeg", "JPEG", this.export_image_format == ExportImageFormat::Jpeg, cx, |this, _ev, _w, cx| {
+            this.export_image_format = ExportImageFormat::Jpeg;
+            this.export_outcome = ExportOutcome::Idle;
+            cx.notify();
+        }))
+        .child(tool_button("img-png", "PNG", this.export_image_format == ExportImageFormat::Png, cx, |this, _ev, _w, cx| {
+            this.export_image_format = ExportImageFormat::Png;
+            this.export_outcome = ExportOutcome::Idle;
+            cx.notify();
+        }))
+        .child(tool_button("img-webp", "WEBP", this.export_image_format == ExportImageFormat::Webp, cx, |this, _ev, _w, cx| {
+            this.export_image_format = ExportImageFormat::Webp;
+            this.export_outcome = ExportOutcome::Idle;
+            cx.notify();
+        }))
+        .child(tool_button("do-export", "書き出し", true, cx, |this, _ev, _w, cx| {
+            this.do_export();
+            cx.notify();
+        }));
+
+    // 出力先 / 結果の表示（長いパスは行内でクリップされる）
+    row = row.child(div().flex_1()).child(match &this.export_outcome {
+        ExportOutcome::Idle => this
+            .export_path()
+            .map(|p| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(FG_DIM))
+                    .child(format!("→ {}", p.display()))
+                    .into_any_element()
+            })
+            .unwrap_or_else(|| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(FG_DIM))
+                    .child("画像を読み込むと出力先を表示")
+                    .into_any_element()
+            }),
+        ExportOutcome::Ok(path) => div()
+            .text_xs()
+            .text_color(rgb(FG))
+            .child(format!("書き出しました: {path}"))
+            .into_any_element(),
+        ExportOutcome::Err(msg) => div()
+            .text_xs()
+            .text_color(rgb(0xff6b6b))
+            .child(msg.clone())
+            .into_any_element(),
+    });
+    row.into_any_element()
 }
 
 /// DynamicImage を GPUI の表示画像へ変換する（RenderImage は BGRA を期待）。
@@ -1559,6 +1719,19 @@ fn load_book(args: &[PathBuf]) -> (Book, SharedString) {
         eprintln!("[spread] 画像が見つかりませんでした");
     }
     (book, title.into())
+}
+
+/// ファイル名として使えない文字を _ に置換する（Windows の予約文字）。
+fn sanitize_file_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn is_image_file(path: &Path) -> bool {
