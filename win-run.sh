@@ -31,7 +31,8 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXE="$REPO_DIR/target/$TRIPLE/$EXE_SUBDIR/$BIN.exe"
 
 # --target を明示する（cargo-xwin に任せるとホストターゲットでビルドされるため）
-(cd "$REPO_DIR" && cargo xwin build --target "$TRIPLE" -p "$BIN" "${BUILD_FLAGS[@]}")
+# -p はパッケージ名（app）。BIN は生成される exe 名の指定にのみ使う。
+(cd "$REPO_DIR" && cargo xwin build --target "$TRIPLE" -p app "${BUILD_FLAGS[@]}")
 
 if [ ! -f "$EXE" ]; then
   echo "[win-run] バイナリが見つかりません: $EXE" >&2
