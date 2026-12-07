@@ -179,6 +179,19 @@ struct ColorPoly {
     points: Vec<(f32, f32)>,
 }
 
+/// 地色統一の範囲の指定方法（すべて正規化多角形へ変換して扱う）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RangeShape {
+    /// ドラッグでフリーハンド（軌跡の頂点を蓄積）
+    Freehand,
+    /// ドラッグで矩形
+    Rect,
+    /// ドラッグ（中心 → 外周）で円
+    Circle,
+    /// クリックで頂点を追加し、直線で結ぶ多角形（最初の点の近くをクリック / 確定で閉じる）
+    Polygon,
+}
+
 /// 地色統一の作業モード（明示的に切り替える。基点色の誤サンプルを防ぐ）
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ColorToolMode {
@@ -186,7 +199,7 @@ enum ColorToolMode {
     BaseColor,
     /// ページをクリックすると除外色を追加する（複数可。この色に近い画素は引き寄せない）
     ExcludeColor,
-    /// ページ上をドラッグすると適用範囲を指定する
+    /// ページ上で範囲を指定する（指定方法は RangeShape に従う）
     Range,
 }
 
@@ -229,6 +242,10 @@ const PULL_BASE_STEP: f32 = 0.25;
 const PULL_VERTEX_STEP: f32 = 4.0;
 /// 地色統一: これ以上動いたらクリックではなくドラッグ（範囲指定）とみなす距離（px）
 const PULL_MIN_DRAG: f32 = 6.0;
+/// 地色統一: 多点指定で「最初の点の近く」とみなす距離（px、これをクリックすると確定）
+const PULL_CLOSE_DIST: f32 = 12.0;
+/// 地色統一: 円の多角形近似の分割数
+const CIRCLE_SEGMENTS: u32 = 32;
 
 struct SpreadWindow {
     focus_handle: FocusHandle,
@@ -258,6 +275,8 @@ struct SpreadWindow {
     color_poly: Option<ColorPoly>,
     /// 地色統一: 現在の作業モード（基点色サンプル / 除外色 / 範囲指定）
     color_mode: ColorToolMode,
+    /// 地色統一: 範囲の指定方法（フリーハンド / 矩形 / 円 / 多点）
+    range_shape: RangeShape,
     /// 地色統一: 除外色一覧（複数可。適用時に op へスナップショットされる）
     exclude_colors: Vec<[u8; 3]>,
     /// 地色統一: 現在の範囲に適用した回数（新しく範囲を指定すると 0 に戻る）
@@ -354,6 +373,7 @@ impl SpreadWindow {
             base_color: None,
             color_poly: None,
             color_mode: ColorToolMode::BaseColor,
+            range_shape: RangeShape::Freehand,
             exclude_colors: Vec::new(),
             color_applied: 0,
             selected: None,
@@ -785,19 +805,31 @@ impl SpreadWindow {
         self.status = Some(format!("基点色を選択: #{r:02X}{g:02X}{b:02X}"));
     }
 
+    /// 範囲を正規化多角形として確定する（新しい範囲なので適用値は 0 へ）。
+    fn set_color_poly(&mut self, poly: ColorPoly, message: String) {
+        self.color_poly = Some(poly);
+        self.color_applied = 0;
+        self.status = Some(message);
+    }
+
+    /// 範囲指定が無効だったことを知らせる（確定済みの囲いも消す）。
+    fn invalid_color_poly(&mut self, message: impl Into<String>) {
+        self.color_poly = None;
+        self.color_applied = 0;
+        self.status = Some(message.into());
+    }
+
     /// フリーハンド描画を正規化座標の多角形へ確定する（アンカーページ基準）。
     /// アンカーページ外へ出た頂点は無視する。頂点が 3 未満なら範囲をクリアし、
     /// 無効だったことをステータスで知らせる（何も囲えていないと分かるように）。
     fn finalize_color_poly(&mut self, fh: &FreehandState, window: &mut Window) {
         let Some(id) = self.page_at(fh.page_index) else {
-            self.color_poly = None;
-            self.status = Some("範囲が確定できませんでした（ページ上で囲ってください）".to_string());
+            self.invalid_color_poly("範囲が確定できませんでした（ページ上で囲ってください）");
             return;
         };
         let (w, h) = self.page_render_dims(id);
         if w == 0 || h == 0 {
-            self.color_poly = None;
-            self.status = Some("範囲が確定できませんでした（ページ上で囲ってください）".to_string());
+            self.invalid_color_poly("範囲が確定できませんでした（ページ上で囲ってください）");
             return;
         }
         let mut pts = Vec::new();
@@ -811,23 +843,129 @@ impl SpreadWindow {
         }
         let n = pts.len();
         if n >= 3 {
-            self.color_poly = Some(ColorPoly {
-                page_index: fh.page_index,
-                points: pts,
-            });
-            // 新しい範囲を指定したので、適用値（累計適用回数）は 0 から始める
-            self.color_applied = 0;
-            self.status = Some(format!(
-                "範囲を指定（{} 頂点、緑の囲い）。「適用（強める）」で基点色へ近づけます",
-                n
-            ));
+            self.set_color_poly(
+                ColorPoly {
+                    page_index: fh.page_index,
+                    points: pts,
+                },
+                format!("範囲を指定（{} 頂点、緑の囲い）。「適用（強める）」で基点色へ近づけます", n),
+            );
         } else {
-            self.color_poly = None;
-            self.color_applied = 0;
-            self.status = Some(format!(
+            self.invalid_color_poly(format!(
                 "範囲が小さすぎるかページの外で、囲いとして無効です（{} 頂点）。もう一度ドラッグしてください",
                 n
             ));
+        }
+    }
+
+    /// 矩形 / 円のドラッグを正規化多角形へ確定する（アンカーページ基準）。
+    /// アンカーページ以外へ出たドラッグは無効として扱う。
+    fn finalize_box_shape(&mut self, drag: DragState, window: &mut Window) {
+        let Some(id) = self.page_at(drag.page_index) else {
+            self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
+            return;
+        };
+        let (w, h) = self.page_render_dims(id);
+        let Some((idx0, x0, y0)) = self.point_to_image(drag.start, window) else {
+            self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
+            return;
+        };
+        let Some((idx1, x1, y1)) = self.point_to_image(drag.current, window) else {
+            self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
+            return;
+        };
+        if idx0 != drag.page_index || idx1 != drag.page_index || w == 0 || h == 0 {
+            self.invalid_color_poly("ドラッグがページの外へ出ています。もう一度指定してください");
+            return;
+        }
+        let poly = match self.range_shape {
+            RangeShape::Rect => {
+                let (rx0, ry0) = (x0.min(x1), y0.min(y1));
+                let (rx1, ry1) = (x0.max(x1), y0.max(y1));
+                let (rw, rh) = (
+                    rx1.saturating_sub(rx0),
+                    ry1.saturating_sub(ry0),
+                );
+                if rw < PULL_MIN_DRAG as u32 || rh < PULL_MIN_DRAG as u32 {
+                    self.invalid_color_poly("矩形が小さすぎます。もう一度ドラッグしてください");
+                    return;
+                }
+                vec![
+                    (rx0 as f32 / w as f32, ry0 as f32 / h as f32),
+                    (rx1 as f32 / w as f32, ry0 as f32 / h as f32),
+                    (rx1 as f32 / w as f32, ry1 as f32 / h as f32),
+                    (rx0 as f32 / w as f32, ry1 as f32 / h as f32),
+                ]
+            }
+            RangeShape::Circle => {
+                let radius = (((x1 as f32 - x0 as f32).powi(2) + (y1 as f32 - y0 as f32).powi(2))
+                    .sqrt())
+                .max(0.0);
+                if radius < PULL_MIN_DRAG {
+                    self.invalid_color_poly("円が小さすぎます。中心から外へドラッグしてください");
+                    return;
+                }
+                let cx = x0 as f32;
+                let cy = y0 as f32;
+                (0..CIRCLE_SEGMENTS)
+                    .map(|i| {
+                        let a = std::f32::consts::TAU * i as f32 / CIRCLE_SEGMENTS as f32;
+                        ((cx + radius * a.cos()) / w as f32, (cy + radius * a.sin()) / h as f32)
+                    })
+                    .collect()
+            }
+            _ => unreachable!("finalize_box_shape is only for Rect/Circle"),
+        };
+        let label = match self.range_shape {
+            RangeShape::Rect => "矩形",
+            _ => "円",
+        };
+        self.set_color_poly(
+            ColorPoly {
+                page_index: drag.page_index,
+                points: poly,
+            },
+            format!("{label}を指定（緑の囲い）。「適用（強める）」で基点色へ近づけます"),
+        );
+    }
+
+    /// 多点指定: クリックで頂点を追加する。最初の点の近くをクリックすると確定する。
+    /// 別ページをクリックした場合は新しい多角形を始める。
+    fn polygon_click(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((index, _, _)) = self.point_to_image(pos, window) else { return };
+        let continuing = matches!(&self.freehand, Some(fh) if fh.page_index == index);
+        if !continuing {
+            // 新しい多角形を始める
+            self.color_poly = None;
+            self.freehand = Some(FreehandState {
+                page_index: index,
+                points: vec![pos],
+                current: pos,
+            });
+            self.drag = None;
+            self.status = Some(format!(
+                "多角形の始点（p.{}）。クリックで頂点を追加し、最初の点の近くをクリック（または「確定」）で閉じる",
+                index + 1
+            ));
+            cx.notify();
+            return;
+        }
+        // 最初の点に近ければ確定、そうでなければ頂点を追加
+        let closes = self.freehand.as_ref().is_some_and(|fh| {
+            fh.points.first().is_some_and(|&first| {
+                let dx = f32::from(pos.x) - f32::from(first.x);
+                let dy = f32::from(pos.y) - f32::from(first.y);
+                (dx * dx + dy * dy).sqrt() <= PULL_CLOSE_DIST
+            })
+        });
+        if closes {
+            if let Some(fh) = self.freehand.take() {
+                self.finalize_color_poly(&fh, window);
+            }
+        } else if let Some(fh) = &mut self.freehand {
+            fh.points.push(pos);
+            fh.current = pos;
+            cx.notify();
         }
     }
 
@@ -894,7 +1032,14 @@ impl SpreadWindow {
         TOOLBAR_R1_H
             + TOOLBAR_EDIT_H
             + TOOLBAR_EXPORT_H
-            + if self.tool.has_params() { TOOLBAR_PARAM_H } else { 0.0 }
+            // 地色統一は「範囲の形」行 + 状態行の 2 行、他は 1 行
+            + if self.tool == Tool::ColorMatch {
+                TOOLBAR_PARAM_H * 2.0
+            } else if self.tool.has_params() {
+                TOOLBAR_PARAM_H
+            } else {
+                0.0
+            }
             + if self.open_panel { TOOLBAR_OPEN_H } else { 0.0 }
     }
 
@@ -1015,7 +1160,7 @@ impl SpreadWindow {
                 }
             }
             // 地色統一: モードで操作を分ける。基点色/除外色モードはクリックで色を選択、
-            // 範囲モードはドラッグでフリーハンド範囲を指定（誤って色がずれるのを防ぐ）
+            // 範囲モードは形状（フリーハンド/矩形/円/多点）に従って範囲を指定する
             Tool::ColorMatch => match self.color_mode {
                 ColorToolMode::BaseColor => {
                     self.sample_base_color(ev.position, window);
@@ -1033,36 +1178,58 @@ impl SpreadWindow {
                     }
                     cx.notify();
                 }
-                ColorToolMode::Range => {
-                    if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
-                        // 新しい範囲を描き直すため、確定済みの囲いを一旦消す
-                        self.color_poly = None;
-                        self.freehand = Some(FreehandState {
-                            page_index: index,
-                            points: vec![ev.position],
-                            current: ev.position,
-                        });
-                        self.drag = None;
-                        cx.notify();
+                ColorToolMode::Range => match self.range_shape {
+                    RangeShape::Freehand => {
+                        if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                            // 新しい範囲を描き直すため、確定済みの囲いを一旦消す
+                            self.color_poly = None;
+                            self.freehand = Some(FreehandState {
+                                page_index: index,
+                                points: vec![ev.position],
+                                current: ev.position,
+                            });
+                            self.drag = None;
+                            cx.notify();
+                        }
                     }
-                }
+                    RangeShape::Rect | RangeShape::Circle => {
+                        if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                            self.color_poly = None;
+                            self.drag = Some(DragState {
+                                page_index: index,
+                                start: ev.position,
+                                current: ev.position,
+                            });
+                            self.freehand = None;
+                            cx.notify();
+                        }
+                    }
+                    RangeShape::Polygon => {
+                        self.polygon_click(ev.position, window, cx);
+                    }
+                },
             },
             _ => {}
         }
     }
 
     fn canvas_mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        // 地色統一: 一定間隔で頂点を蓄積する（ドラッグ中のみ）
-        if let Some(fh) = &mut self.freehand {
-            let last = fh.points.last().copied().unwrap_or(fh.current);
-            let dx = (f32::from(ev.position.x) - f32::from(last.x)).abs();
-            let dy = (f32::from(ev.position.y) - f32::from(last.y)).abs();
-            if dx >= PULL_VERTEX_STEP || dy >= PULL_VERTEX_STEP {
-                fh.points.push(ev.position);
+        // 地色統一: フリーハンド形状のときだけ一定間隔で頂点を蓄積する（多点はクリックのみ）
+        let freehand_active = self.tool == Tool::ColorMatch
+            && self.color_mode == ColorToolMode::Range
+            && self.range_shape == RangeShape::Freehand;
+        if freehand_active {
+            if let Some(fh) = &mut self.freehand {
+                let last = fh.points.last().copied().unwrap_or(fh.current);
+                let dx = (f32::from(ev.position.x) - f32::from(last.x)).abs();
+                let dy = (f32::from(ev.position.y) - f32::from(last.y)).abs();
+                if dx >= PULL_VERTEX_STEP || dy >= PULL_VERTEX_STEP {
+                    fh.points.push(ev.position);
+                }
+                fh.current = ev.position;
+                cx.notify();
+                return;
             }
-            fh.current = ev.position;
-            cx.notify();
-            return;
         }
         if let Some(drag) = &mut self.drag {
             drag.current = ev.position;
@@ -1071,19 +1238,30 @@ impl SpreadWindow {
     }
 
     fn canvas_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // 地色統一（範囲モード）: ドラッグを範囲として確定する。小さすぎるドラッグは無効と知らせる
+        // 地色統一（範囲モード）: 形状に応じて範囲を確定する。小さすぎる指定は無効と知らせる
         if self.tool == Tool::ColorMatch {
-            if let Some(fh) = self.freehand.take() {
-                let first = fh.points.first().copied().unwrap_or(fh.current);
-                let dx = (f32::from(fh.current.x) - f32::from(first.x)).abs();
-                let dy = (f32::from(fh.current.y) - f32::from(first.y)).abs();
-                if dx >= PULL_MIN_DRAG || dy >= PULL_MIN_DRAG {
-                    self.finalize_color_poly(&fh, window);
-                } else {
-                    self.color_poly = None;
-                    self.status = Some(
-                        "ドラッグが小さすぎて範囲になりません（クリックは基点色モードで使います）。もう一度ドラッグしてください".to_string(),
-                    );
+            if self.color_mode == ColorToolMode::Range {
+                match self.range_shape {
+                    RangeShape::Freehand => {
+                        if let Some(fh) = self.freehand.take() {
+                            let first = fh.points.first().copied().unwrap_or(fh.current);
+                            let dx = (f32::from(fh.current.x) - f32::from(first.x)).abs();
+                            let dy = (f32::from(fh.current.y) - f32::from(first.y)).abs();
+                            if dx >= PULL_MIN_DRAG || dy >= PULL_MIN_DRAG {
+                                self.finalize_color_poly(&fh, window);
+                            } else {
+                                self.invalid_color_poly(
+                                    "ドラッグが小さすぎて範囲になりません。もう一度ドラッグしてください",
+                                );
+                            }
+                        }
+                    }
+                    RangeShape::Polygon => { /* 確定は最初の点の近くクリックまたは「確定」ボタンで行う */ }
+                    RangeShape::Rect | RangeShape::Circle => {
+                        if let Some(drag) = self.drag.take() {
+                            self.finalize_box_shape(drag, window);
+                        }
+                    }
                 }
             }
             cx.notify();
@@ -1327,6 +1505,7 @@ impl SpreadWindow {
         self.base_color = None;
         self.color_poly = None;
         self.color_mode = ColorToolMode::BaseColor;
+        self.range_shape = RangeShape::Freehand;
         self.exclude_colors.clear();
         self.color_applied = 0;
         self.scope = ApplyScope::Visible;
@@ -1820,19 +1999,71 @@ fn canvas(
         row = row.child(page_tile(*index, rect.clone(), image, selected));
     }
 
-    // 地色統一: フリーハンド範囲の表示。
-    // 描画中はアクセント色（青）の開いた折れ線、確定後は緑の閉じた輪郭（終点→始点も補間）で区別する。
+    // 地色統一: 描画中はアクセント色（青）、確定後は緑の閉じた輪郭で区別する。
     const COLOR_OK: u32 = 0x3fb950;
+    if this.tool == Tool::ColorMatch && this.color_mode == ColorToolMode::Range {
+        match this.range_shape {
+            RangeShape::Freehand => {
+                if let Some(fh) = &this.freehand {
+                    let mut pts: Vec<(f32, f32)> = fh
+                        .points
+                        .iter()
+                        .map(|p| (f32::from(p.x), f32::from(p.y) - HEADER_H))
+                        .collect();
+                    pts.push((f32::from(fh.current.x), f32::from(fh.current.y) - HEADER_H));
+                    row = row.child(poly_vertex_dots(&pts, ACCENT, 3.0, false));
+                }
+            }
+            RangeShape::Rect => {
+                // 矩形は crop と同じ半透明の範囲表示
+                if let Some(drag) = &this.drag {
+                    row = row.child(crop_overlay(drag));
+                }
+            }
+            RangeShape::Circle => {
+                if let Some(drag) = &this.drag {
+                    let cx = f32::from(drag.start.x);
+                    let cy = f32::from(drag.start.y) - HEADER_H;
+                    let dx = f32::from(drag.current.x) - f32::from(drag.start.x);
+                    let dy = f32::from(drag.current.y) - f32::from(drag.start.y);
+                    let radius = (dx * dx + dy * dy).sqrt();
+                    let pts: Vec<(f32, f32)> = (0..CIRCLE_SEGMENTS)
+                        .map(|i| {
+                            let a = std::f32::consts::TAU * i as f32 / CIRCLE_SEGMENTS as f32;
+                            (cx + radius * a.cos(), cy + radius * a.sin())
+                        })
+                        .collect();
+                    row = row.child(poly_vertex_dots(&pts, ACCENT, 3.0, true));
+                }
+            }
+            RangeShape::Polygon => {
+                if let Some(fh) = &this.freehand {
+                    let pts: Vec<(f32, f32)> = fh
+                        .points
+                        .iter()
+                        .map(|p| (f32::from(p.x), f32::from(p.y) - HEADER_H))
+                        .collect();
+                    row = row.child(poly_vertex_dots(&pts, ACCENT, 4.0, false));
+                    // 始点に大きめのマーカー（閉じる位置の目印）
+                    if let Some(&first) = fh.points.first() {
+                        row = row.child(
+                            div()
+                                .absolute()
+                                .left(px(f32::from(first.x) - 2.5))
+                                .top(px(f32::from(first.y) - HEADER_H - 2.5))
+                                .w(px(5.0))
+                                .h(px(5.0))
+                                .rounded_full()
+                                .bg(rgb(0xffffff)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // 確定済みの範囲（緑の閉じた輪郭、全形状共通の正規化多角形）
     if this.tool == Tool::ColorMatch {
-        if let Some(fh) = &this.freehand {
-            let mut pts: Vec<(f32, f32)> = fh
-                .points
-                .iter()
-                .map(|p| (f32::from(p.x), f32::from(p.y) - HEADER_H))
-                .collect();
-            pts.push((f32::from(fh.current.x), f32::from(fh.current.y) - HEADER_H));
-            row = row.child(poly_vertex_dots(&pts, ACCENT, 3.0, false));
-        } else if let Some(poly) = &this.color_poly {
+        if let Some(poly) = &this.color_poly {
             if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == poly.page_index) {
                 let pts: Vec<(f32, f32)> = poly
                     .points
@@ -1874,26 +2105,19 @@ fn crop_overlay(drag: &DragState) -> impl IntoElement {
 }
 
 /// 地色統一の範囲表示: キャンバス座標の頂点列をドットで描く。
-/// 描画中（closed = false）は開いた折れ線、確定後（closed = true）は
-/// 終点 → 始点を補間して閉じた輪郭に見せる。
+/// 隣り合う点の間は PULL_VERTEX_STEP 間隔で補間して線に見せ、closed なら終点 → 始点も補間する。
+/// 描画中（closed = false）は青の開いた折れ線、確定後（closed = true）は緑の閉じた輪郭になる。
 fn poly_vertex_dots(points_canvas: &[(f32, f32)], color: u32, dot_px: f32, closed: bool) -> impl IntoElement {
-    let mut wrap = div().absolute().left(px(0.0)).top(px(0.0));
-    let mut pts: Vec<(f32, f32)> = points_canvas.to_vec();
-    if closed && pts.len() >= 2 {
-        // 閉じる辺（最後の頂点 → 最初の頂点）を一定間隔で補間してドットを足す
-        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
-            let (dx, dy) = (last.0 - first.0, last.1 - first.1);
-            let len = (dx * dx + dy * dy).sqrt();
-            if len > 0.0 {
-                let count = (len / PULL_VERTEX_STEP).ceil().max(1.0) as usize;
-                for k in 1..count {
-                    let t = k as f32 / count as f32;
-                    pts.push((first.0 + dx * t, first.1 + dy * t));
-                }
-            }
-        }
+    let mut pts: Vec<(f32, f32)> = Vec::new();
+    for pair in points_canvas.windows(2) {
+        push_interpolated(&mut pts, pair[0], pair[1]);
+    }
+    if closed && points_canvas.len() >= 2 {
+        // 閉じる辺（最後の頂点 → 最初の頂点）
+        push_interpolated(&mut pts, *points_canvas.last().unwrap(), points_canvas[0]);
     }
     let r = dot_px / 2.0;
+    let mut wrap = div().absolute().left(px(0.0)).top(px(0.0));
     for &(x, y) in &pts {
         wrap = wrap.child(
             div()
@@ -1907,6 +2131,21 @@ fn poly_vertex_dots(points_canvas: &[(f32, f32)], color: u32, dot_px: f32, close
         );
     }
     wrap
+}
+
+/// 2 点間を PULL_VERTEX_STEP 間隔で補間し、終点以外を out へ追加する。
+fn push_interpolated(out: &mut Vec<(f32, f32)>, from: (f32, f32), to: (f32, f32)) {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= PULL_VERTEX_STEP {
+        out.push(from);
+        return;
+    }
+    let count = (len / PULL_VERTEX_STEP).ceil() as usize;
+    for k in 0..count {
+        let t = k as f32 / count as f32;
+        out.push((from.0 + dx * t, from.1 + dy * t));
+    }
 }
 
 /// 1 ページ分のタイル。矩形は canvas_tiles が算出した内容サイズ（共通スケール × ピクセル寸法）
@@ -2286,8 +2525,78 @@ fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
     group
 }
 
+/// 地色統一: 範囲の形（フリーハンド / 矩形 / 円 / 多点）の選択行。
+/// 多点の作図中は頂点数と「確定」ボタンを表示する。
+fn color_shape_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let shape = this.range_shape;
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .h(px(TOOLBAR_PARAM_H))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("範囲の形"))
+        .child(tool_button("shape-freehand", "手書き", shape == RangeShape::Freehand, cx, |this, _ev, _w, cx| {
+            this.range_shape = RangeShape::Freehand;
+            this.freehand = None;
+            this.drag = None;
+            cx.notify();
+        }))
+        .child(tool_button("shape-rect", "矩形", shape == RangeShape::Rect, cx, |this, _ev, _w, cx| {
+            this.range_shape = RangeShape::Rect;
+            this.freehand = None;
+            this.drag = None;
+            cx.notify();
+        }))
+        .child(tool_button("shape-circle", "円", shape == RangeShape::Circle, cx, |this, _ev, _w, cx| {
+            this.range_shape = RangeShape::Circle;
+            this.freehand = None;
+            this.drag = None;
+            cx.notify();
+        }))
+        .child(tool_button("shape-poly", "多点", shape == RangeShape::Polygon, cx, |this, _ev, _w, cx| {
+            this.range_shape = RangeShape::Polygon;
+            this.freehand = None;
+            this.drag = None;
+            cx.notify();
+        }));
+
+    // 多点の作図状況（頂点数 + 確定ボタン）
+    if shape == RangeShape::Polygon {
+        let n = this
+            .freehand
+            .as_ref()
+            .map(|fh| fh.points.len())
+            .unwrap_or(0);
+        row = row
+            .child(div().w(px(10.0)))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(if n >= 3 { 0x3fb950 } else { FG_DIM }))
+                    .child(format!("n 点: {}", n)),
+            );
+        if n >= 3 {
+            row = row.child(tool_button("cm-poly-done", "確定", true, cx, |this, _ev, window, cx| {
+                if let Some(fh) = this.freehand.take() {
+                    this.finalize_color_poly(&fh, window);
+                }
+                cx.notify();
+            }));
+        }
+    }
+    row.into_any_element()
+}
+
 /// パラメータ行（ツール選択中のみ表示）。値調整と適用を行う。
 fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    // 地色統一は「範囲の形」行 + 状態行の 2 行構成
+    let mut bar = div().flex().flex_col();
+    if this.tool == Tool::ColorMatch {
+        bar = bar.child(color_shape_row(this, cx));
+    }
+
     let mut row = div()
         .flex()
         .flex_row()
@@ -2509,7 +2818,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
     if let Some(status) = &this.status {
         row = row.child(div().text_xs().text_color(rgb(FG_DIM)).child(status.clone()));
     }
-    row.into_any_element()
+    bar.child(row).into_any_element()
 }
 
 /// 「単独表示/見開きに戻す」トグル。選択中ページが対象。
