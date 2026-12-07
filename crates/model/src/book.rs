@@ -277,7 +277,7 @@ impl Book {
     /// あとからページ単位で個別に undo できる。適用できたページ数を返す。
     pub fn apply_op_to(&mut self, ids: &[PageId], op: EditOp) -> usize {
         ids.iter()
-            .filter(|id| self.apply_op(**id, op))
+            .filter(|id| self.apply_op(**id, op.clone()))
             .count()
     }
 

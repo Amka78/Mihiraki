@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// 元画像は書き換えず、この操作の列が履歴に記録され、表示・エクスポート時に
 /// 元画像へ先頭から適用される。プロジェクト保存のため serde 対応。
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EditOp {
     /// 90° 単位の回転（0 は無操作）。
     Rotate { quarter_turns: i32 },
@@ -22,6 +22,13 @@ pub enum EditOp {
     SpotRemove { x: u32, y: u32, radius: u32 },
     /// 指定サイズへの拡大縮小（縦横比を無視して width×height に変形）。
     Resize { width: u32, height: u32 },
+    /// 地色統一: フリーハンド範囲（poly、正規化座標 0..1）内の全画素を
+    /// 基点色 base へ strength だけ引き寄せる（pixel' = base*strength + pixel*(1-strength)）。
+    PullToBase {
+        base: [u8; 3],
+        poly: Vec<(f32, f32)>,
+        strength: f32,
+    },
 }
 
 impl EditOp {
@@ -37,6 +44,7 @@ impl EditOp {
             EditOp::Denoise { strength } => format!("ノイズ除去 {}", strength),
             EditOp::SpotRemove { .. } => "スポット除去".to_string(),
             EditOp::Resize { width, height } => format!("リサイズ {}×{}", width, height),
+            EditOp::PullToBase { strength, .. } => format!("地色統一 {:.0}%", strength * 100.0),
         }
     }
 
@@ -92,8 +100,100 @@ impl EditOp {
                     );
                 }
             }
+            EditOp::PullToBase { base, poly, strength } => {
+                apply_pull_to_base(img, *base, poly, *strength);
+            }
         }
     }
+}
+
+/// 地色統一: 正規化座標の多角形（poly）内の全画素を base へ strength だけ引き寄せる。
+///
+/// 効率のため、まず多角形をページ寸法にスケールしてバウンディングボックスを取り、
+/// 走査線ごとに辺との交差を数えて範囲内外を判定する（画素ごとの内外判定はしない）。
+fn apply_pull_to_base(img: &mut DynamicImage, base: [u8; 3], poly: &[(f32, f32)], strength: f32) {
+    if poly.len() < 3 || strength <= 0.0 {
+        return;
+    }
+    let (w, h) = (img.width(), img.height());
+    if w < 2 || h < 2 {
+        return;
+    }
+    // 正規化座標 → 画素座標（画像の端にクランプ）
+    let pts: Vec<(f32, f32)> = poly
+        .iter()
+        .map(|&(fx, fy)| {
+            (
+                (fx * w as f32).clamp(0.0, (w - 1) as f32),
+                (fy * h as f32).clamp(0.0, (h - 1) as f32),
+            )
+        })
+        .collect();
+    let mut min_x = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut min_y = f32::MAX;
+    let mut max_y = f32::MIN;
+    for &(x, y) in &pts {
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    let x0 = (min_x.floor() as i64).max(0);
+    let x1 = (max_x.ceil() as i64).min(w as i64 - 1);
+    let y0 = (min_y.floor() as i64).max(0);
+    let y1 = (max_y.ceil() as i64).min(h as i64 - 1);
+    if x0 > x1 || y0 > y1 {
+        return;
+    }
+
+    // RGBA で一度に処理（他操作と同じく Rgba8 に正規化される）
+    let mut rgba = img.to_rgba8();
+    let strength = strength.clamp(0.0, 1.0) as f32;
+    let n = pts.len();
+    // 走査線ごとに辺との交差 X を求め、交差ペアの間を「範囲内」としてマークする
+    // （even-odd 規則。画素ごとの内外判定はしない）
+    let mut inside = vec![false; (x1 - x0 + 1) as usize];
+    for y in y0..=y1 {
+        let yf = y as f32 + 0.5;
+        let mut intersections = Vec::with_capacity(n);
+        for i in 0..n {
+            let (x_a, y_a) = pts[i];
+            let (x_b, y_b) = pts[(i + 1) % n];
+            if (y_a <= yf && y_b > yf) || (y_b <= yf && y_a > yf) {
+                let t = (yf - y_a) / (y_b - y_a);
+                intersections.push(x_a + t * (x_b - x_a));
+            }
+        }
+        intersections.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for pair in intersections.chunks(2) {
+            if pair.len() < 2 {
+                continue;
+            }
+            let start = (pair[0].ceil() as i64 - x0).max(0);
+            let end = (pair[1].floor() as i64 - x0).min(inside.len() as i64 - 1);
+            for k in start..=end {
+                inside[k as usize] = true;
+            }
+        }
+        for (k, &is_in) in inside.iter().enumerate() {
+            if !is_in {
+                continue;
+            }
+            let px = (x0 + k as i64) as u32;
+            let py = y as u32;
+            let p = rgba.get_pixel(px, py);
+            let mut out = [0u8; 4];
+            for c in 0..3 {
+                out[c] = ((base[c] as f32) * strength + p[c] as f32 * (1.0 - strength))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            out[3] = p[3];
+            rgba.put_pixel(px, py, image::Rgba(out));
+        }
+    }
+    *img = DynamicImage::ImageRgba8(rgba);
 }
 
 const RGBA_WHITE: image::Rgba<u8> = image::Rgba([255, 255, 255, 255]);
@@ -233,6 +333,81 @@ mod tests {
         // quarter_turns 4 = 一周
         assert_eq!(a.to_rgb8(), img.to_rgb8());
         assert_eq!(b.to_rgb8(), img.to_rgb8());
+    }
+
+    #[test]
+    fn pull_to_base_mixes_inside_polygon_only() {
+        // 10x10 を赤で塗り、下半分（y 0.5〜1.0）の長方形範囲を白へ 50% 引き寄せる
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_pixel(10, 10, Rgb([200, 0, 0])));
+        let poly = vec![(0.0f32, 0.5), (1.0, 0.5), (1.0, 1.0), (0.0, 1.0)];
+        EditOp::PullToBase {
+            base: [255, 255, 255],
+            poly: poly.clone(),
+            strength: 0.5,
+        }
+        .apply(&mut img);
+        let rgb = img.to_rgb8();
+        // 範囲内（下半分）: 200*0.5 + 255*0.5 = 227.5 → 228
+        assert_eq!(rgb.get_pixel(0, 5), &Rgb([228, 128, 128]));
+        assert_eq!(rgb.get_pixel(9, 9), &Rgb([228, 128, 128]));
+        // 範囲外（上半分）: 変化しない
+        assert_eq!(rgb.get_pixel(0, 0), &Rgb([200, 0, 0]));
+        assert_eq!(rgb.get_pixel(9, 4), &Rgb([200, 0, 0]));
+    }
+
+    #[test]
+    fn pull_to_base_strength_accumulates_toward_base() {
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([100, 100, 100])));
+        let poly = vec![(0.0f32, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let op = EditOp::PullToBase {
+            base: [255, 255, 255],
+            poly,
+            strength: 0.25,
+        };
+        // 1 回目: 100*0.75 + 255*0.25 = 138.75 → 139
+        op.apply(&mut img);
+        assert_eq!(img.to_rgb8().get_pixel(1, 1), &Rgb([139, 139, 139]));
+        // 2 回目: 139*0.75 + 255*0.25 = 168 → 白に近づく
+        op.apply(&mut img);
+        assert_eq!(img.to_rgb8().get_pixel(1, 1), &Rgb([168, 168, 168]));
+    }
+
+    #[test]
+    fn pull_to_base_scales_polygon_to_image_size() {
+        // 同じ正規化範囲を異なる寸法（8x8 と 16x16）へ適用して、右下隅が混ざること
+        for size in [8u32, 16u32] {
+            let mut img =
+                DynamicImage::ImageRgb8(RgbImage::from_pixel(size, size, Rgb([10, 10, 10])));
+            let poly = vec![
+                (0.5f32, 0.5),
+                (1.0, 0.5),
+                (1.0, 1.0),
+                (0.5, 1.0),
+            ];
+            EditOp::PullToBase {
+                base: [250, 250, 250],
+                poly: poly.clone(),
+                strength: 1.0,
+            }
+            .apply(&mut img);
+            let rgb = img.to_rgb8();
+            // 範囲内の右下: 完全に基点色へ
+            assert_eq!(rgb.get_pixel(size - 1, size - 1), &Rgb([250, 250, 250]), "size {size}");
+            // 範囲外の左上: 変化しない
+            assert_eq!(rgb.get_pixel(0, 0), &Rgb([10, 10, 10]), "size {size}");
+        }
+    }
+
+    #[test]
+    fn pull_to_base_with_few_points_is_noop() {
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([7, 7, 7])));
+        EditOp::PullToBase {
+            base: [255, 255, 255],
+            poly: vec![(0.0, 0.0), (1.0, 1.0)],
+            strength: 1.0,
+        }
+        .apply(&mut img);
+        assert_eq!(img.to_rgb8().get_pixel(0, 0), &Rgb([7, 7, 7]));
     }
 
     #[test]

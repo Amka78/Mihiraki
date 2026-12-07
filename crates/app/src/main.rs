@@ -25,6 +25,7 @@ use model::export::{
 use model::load::{load_book_from, load_book_from_args};
 use model::ops::EditOp;
 use model::project::{ViewState, is_project_file, load_project, save_project};
+use image::GenericImageView;
 
 actions!(
     spread,
@@ -56,6 +57,8 @@ enum Tool {
     Denoise,
     SpotRemove,
     Resize,
+    /// 地色統一: 基点色 + フリーハンド範囲内の色を基点色へ引き寄せる
+    ColorMatch,
 }
 
 impl Tool {
@@ -68,6 +71,7 @@ impl Tool {
             Tool::Denoise => "ノイズ",
             Tool::SpotRemove => "スポット",
             Tool::Resize => "リサイズ",
+            Tool::ColorMatch => "地色統一",
         }
     }
 
@@ -86,6 +90,7 @@ impl Tool {
             Tool::Denoise => "tool-denoise",
             Tool::SpotRemove => "tool-spot",
             Tool::Resize => "tool-resize",
+            Tool::ColorMatch => "tool-color",
         }
     }
 }
@@ -157,6 +162,23 @@ struct DragState {
     current: Point<Pixels>,
 }
 
+/// 地色統一: フリーハンド範囲の描画中状態（ウィンドウ座標の頂点列）
+struct FreehandState {
+    /// 描画開始ページの index
+    page_index: usize,
+    /// 蓄積した頂点（ウィンドウ座標）
+    points: Vec<Point<Pixels>>,
+    /// マウス現在位置（ウィンドウ座標）
+    current: Point<Pixels>,
+}
+
+/// 地色統一: 確定済みのフリーハンド範囲（アンカーページ基準の正規化座標 0..1）
+#[derive(Clone)]
+struct ColorPoly {
+    page_index: usize,
+    points: Vec<(f32, f32)>,
+}
+
 /// パラメータの増減指示
 #[derive(Clone, Copy)]
 enum ParamNudge {
@@ -190,6 +212,12 @@ const THUMB_MAX_H: u32 = 240;
 /// パネル内サムネイルの表示枠
 const THUMB_BOX_W: f32 = 44.0;
 const THUMB_BOX_H: f32 = 60.0;
+/// 地色統一: 1 クリック（適用・強める）あたりの引き寄せ強度
+const PULL_BASE_STEP: f32 = 0.25;
+/// 地色統一: フリーハンド描画中に頂点を追加する間隔（px）
+const PULL_VERTEX_STEP: f32 = 4.0;
+/// 地色統一: これ以上動いたらクリックではなくドラッグ（範囲指定）とみなす距離（px）
+const PULL_MIN_DRAG: f32 = 6.0;
 
 struct SpreadWindow {
     focus_handle: FocusHandle,
@@ -211,6 +239,12 @@ struct SpreadWindow {
     params: ParamState,
     /// トリミングのドラッグ中
     drag: Option<DragState>,
+    /// 地色統一: フリーハンド範囲の描画中
+    freehand: Option<FreehandState>,
+    /// 地色統一: 基点色（ページをクリックしてサンプル）
+    base_color: Option<[u8; 3]>,
+    /// 地色統一: 確定済みの適用範囲（正規化座標）
+    color_poly: Option<ColorPoly>,
     /// クリックで選択中のページ index（単独表示・基準ページの切替対象）
     selected: Option<usize>,
     /// 画像の表示方法
@@ -299,6 +333,9 @@ impl SpreadWindow {
             scope: ApplyScope::Visible,
             params: ParamState::default(),
             drag: None,
+            freehand: None,
+            base_color: None,
+            color_poly: None,
             selected: None,
             fit_mode: ImageFitMode::FitWindow,
             fit_basis: None,
@@ -568,21 +605,24 @@ impl SpreadWindow {
         }
     }
 
-    /// 適用範囲へ操作を一括適用（回転・デスキュー・レベル・ノイズ用）
+    /// 適用範囲へ操作を一括適用（回転・デスキュー・レベル・ノイズ・地色統一用）
     fn apply_scoped(&mut self, op: EditOp) {
         let ids = self.scope_ids();
         if ids.is_empty() {
             return;
         }
+        let label = op.label();
         self.book.apply_op_to(&ids, op);
         // サイズが変わりうる操作のため、フィット基準の寸法キャッシュを無効化する
         self.render_dims.clear();
-        self.status = Some(format!("{}・{}を適用", self.scope_label(), op.label()));
+        self.status = Some(format!("{}・{}を適用", self.scope_label(), label));
     }
 
     fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
         self.drag = None;
+        self.freehand = None;
+        // 基点色・範囲はセッション状態として保持する（ツールを離れても失わない）
         // リサイズは表示中ページの現在サイズを初期値にする（適用直前の実寸を基準に調整）
         if tool == Tool::Resize {
             if let Some(index) = self.current_slot().first().copied()
@@ -702,6 +742,78 @@ impl SpreadWindow {
             self.status = Some(format!("{}・スポット除去を適用", self.scope_label()));
         }
         self.render_dims.clear();
+        cx.notify();
+    }
+
+    // ---- 地色統一（基点色 + フリーハンド範囲） ----
+
+    /// クリック位置の画素を基点色としてサンプルする。
+    fn sample_base_color(&mut self, pos: Point<Pixels>, window: &mut Window) {
+        let Some((index, x, y)) = self.point_to_image(pos, window) else { return };
+        let Some(id) = self.page_at(index) else { return };
+        let Some(img) = self.book.render_page(id) else { return };
+        let p = img.get_pixel(x, y);
+        self.base_color = Some([p[0], p[1], p[2]]);
+        self.status = Some(format!(
+            "基点色を選択: #{:02X}{:02X}{:02X}",
+            p[0], p[1], p[2]
+        ));
+    }
+
+    /// フリーハンド描画を正規化座標の多角形へ確定する（アンカーページ基準）。
+    /// アンカーページ外へ出た頂点は無視する。頂点が 3 未満なら範囲をクリアする。
+    fn finalize_color_poly(&mut self, fh: &FreehandState, window: &mut Window) {
+        let Some(id) = self.page_at(fh.page_index) else {
+            self.color_poly = None;
+            return;
+        };
+        let (w, h) = self.page_render_dims(id);
+        if w == 0 || h == 0 {
+            self.color_poly = None;
+            return;
+        }
+        let mut pts = Vec::new();
+        for &p in &fh.points {
+            match self.point_to_image(p, window) {
+                Some((idx, x, y)) if idx == fh.page_index => {
+                    pts.push((x as f32 / w as f32, y as f32 / h as f32));
+                }
+                _ => {}
+            }
+        }
+        let n = pts.len();
+        if n >= 3 {
+            self.color_poly = Some(ColorPoly {
+                page_index: fh.page_index,
+                points: pts,
+            });
+            self.status = Some(format!(
+                "範囲を指定（{} 頂点）。「適用（強める）」で基点色へ近づけます",
+                n
+            ));
+        } else {
+            self.color_poly = None;
+        }
+    }
+
+    /// 「適用（強める）」: 基点色 + 範囲で PullToBase を 1 ステップ適用する（強度 PULL_BASE_STEP）。
+    /// 押すたびに履歴へ 1 件追加され、範囲内の色が基点色へ収束する。
+    fn apply_color_match(&mut self, cx: &mut Context<Self>) {
+        let Some(base) = self.base_color else {
+            self.status = Some("ページをクリックして基点色を選択してください".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(poly) = self.color_poly.clone() else {
+            self.status = Some("ドラッグして適用範囲を指定してください".to_string());
+            cx.notify();
+            return;
+        };
+        self.apply_scoped(EditOp::PullToBase {
+            base,
+            poly: poly.points,
+            strength: PULL_BASE_STEP,
+        });
         cx.notify();
     }
 
@@ -863,11 +975,35 @@ impl SpreadWindow {
                     self.apply_spot(index, x, y, cx);
                 }
             }
+            // 地色統一: クリック（基点色サンプル）とドラッグ（範囲指定）を mouse_up で判別する
+            Tool::ColorMatch => {
+                if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                    self.freehand = Some(FreehandState {
+                        page_index: index,
+                        points: vec![ev.position],
+                        current: ev.position,
+                    });
+                    self.drag = None;
+                    cx.notify();
+                }
+            }
             _ => {}
         }
     }
 
     fn canvas_mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        // 地色統一: 一定間隔で頂点を蓄積する（ドラッグ中のみ）
+        if let Some(fh) = &mut self.freehand {
+            let last = fh.points.last().copied().unwrap_or(fh.current);
+            let dx = (f32::from(ev.position.x) - f32::from(last.x)).abs();
+            let dy = (f32::from(ev.position.y) - f32::from(last.y)).abs();
+            if dx >= PULL_VERTEX_STEP || dy >= PULL_VERTEX_STEP {
+                fh.points.push(ev.position);
+            }
+            fh.current = ev.position;
+            cx.notify();
+            return;
+        }
         if let Some(drag) = &mut self.drag {
             drag.current = ev.position;
             cx.notify();
@@ -875,6 +1011,21 @@ impl SpreadWindow {
     }
 
     fn canvas_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // 地色統一: ドラッグなら範囲を確定、ほとんど動いていなければクリック（基点色サンプル）
+        if self.tool == Tool::ColorMatch {
+            if let Some(fh) = self.freehand.take() {
+                let first = fh.points.first().copied().unwrap_or(fh.current);
+                let dx = (f32::from(fh.current.x) - f32::from(first.x)).abs();
+                let dy = (f32::from(fh.current.y) - f32::from(first.y)).abs();
+                if dx >= PULL_MIN_DRAG || dy >= PULL_MIN_DRAG {
+                    self.finalize_color_poly(&fh, window);
+                } else {
+                    self.sample_base_color(first, window);
+                }
+            }
+            cx.notify();
+            return;
+        }
         let Some(drag) = self.drag.take() else { return };
         if self.tool != Tool::Crop {
             return;
@@ -1109,6 +1260,9 @@ impl SpreadWindow {
         self.thumbs.clear();
         self.selected = None;
         self.drag = None;
+        self.freehand = None;
+        self.base_color = None;
+        self.color_poly = None;
         self.scope = ApplyScope::Visible;
         self.tool = Tool::Rotate;
         self.params = ParamState::default();
@@ -1593,11 +1747,38 @@ fn canvas(
         .on_mouse_down(MouseButton::Left, cx.listener(SpreadWindow::canvas_mouse_down))
         .on_mouse_up(MouseButton::Left, cx.listener(SpreadWindow::canvas_mouse_up))
         .on_mouse_move(cx.listener(SpreadWindow::canvas_mouse_move));
-    for (index, rect) in tiles {
-        let Some(id) = this.page_at(index) else { continue };
+    for (index, rect) in &tiles {
+        let Some(id) = this.page_at(*index) else { continue };
         let Some(image) = this.page_image(id) else { continue };
-        let selected = this.selected == Some(index);
-        row = row.child(page_tile(index, rect, image, selected));
+        let selected = this.selected == Some(*index);
+        row = row.child(page_tile(*index, rect.clone(), image, selected));
+    }
+
+    // 地色統一: フリーハンド範囲の表示（描画中は頂点列、確定後はアンカーページのタイルへ写像）
+    if this.tool == Tool::ColorMatch {
+        if let Some(fh) = &this.freehand {
+            let mut pts: Vec<(f32, f32)> = fh
+                .points
+                .iter()
+                .map(|p| (f32::from(p.x), f32::from(p.y) - HEADER_H))
+                .collect();
+            pts.push((f32::from(fh.current.x), f32::from(fh.current.y) - HEADER_H));
+            row = row.child(poly_vertex_dots(&pts));
+        } else if let Some(poly) = &this.color_poly {
+            if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == poly.page_index) {
+                let pts: Vec<(f32, f32)> = poly
+                    .points
+                    .iter()
+                    .map(|&(fx, fy)| {
+                        (
+                            f32::from(rect.origin.x) + fx * f32::from(rect.size.width),
+                            f32::from(rect.origin.y) + fy * f32::from(rect.size.height),
+                        )
+                    })
+                    .collect();
+                row = row.child(poly_vertex_dots(&pts));
+            }
+        }
     }
 
     // トリミング中の範囲表示（キャンバス座標系）
@@ -1622,6 +1803,24 @@ fn crop_overlay(drag: &DragState) -> impl IntoElement {
         .border_1()
         .border_color(rgb(ACCENT))
         .bg(rgba(0x4f9cf933))
+}
+
+/// 地色統一の範囲表示: キャンバス座標の頂点列をドットで描く（描画中は折れ線、確定後は輪郭）
+fn poly_vertex_dots(points_canvas: &[(f32, f32)]) -> impl IntoElement {
+    let mut wrap = div().absolute().left(px(0.0)).top(px(0.0));
+    for &(x, y) in points_canvas {
+        wrap = wrap.child(
+            div()
+                .absolute()
+                .left(px(x - 1.5))
+                .top(px(y - 1.5))
+                .w(px(3.0))
+                .h(px(3.0))
+                .rounded_full()
+                .bg(rgb(ACCENT)),
+        );
+    }
+    wrap
 }
 
 /// 1 ページ分のタイル。矩形は canvas_tiles が算出した内容サイズ（共通スケール × ピクセル寸法）
@@ -1985,6 +2184,7 @@ fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         Tool::Denoise,
         Tool::SpotRemove,
         Tool::Resize,
+        Tool::ColorMatch,
     ] {
         group = group.child(tool_button(
             tool.id(),
@@ -2082,13 +2282,72 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 .child(div().w(px(8.0)))
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("px"));
         }
+        Tool::ColorMatch => {
+            row = row
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("基点色"))
+                .child(match this.base_color {
+                    Some([r, g, b]) => div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(0x000000))
+                                .bg(rgb((r as u32) << 16 | (g as u32) << 8 | b as u32)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(FG))
+                                .child(format!("#{r:02X}{g:02X}{b:02X}")),
+                        )
+                        .into_any_element(),
+                    None => div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("未選択（ページをクリック）")
+                        .into_any_element(),
+                })
+                .child(div().w(px(12.0)))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("範囲"))
+                .child(div().text_xs().text_color(rgb(FG)).child(
+                    match &this.color_poly {
+                        Some(p) if p.points.len() >= 3 => format!("{} 頂点", p.points.len()),
+                        _ => "未指定".to_string(),
+                    },
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("ページ上をドラッグで範囲指定"),
+                );
+        }
         Tool::Rotate => {}
     }
 
-    if matches!(this.tool, Tool::Deskew | Tool::Level | Tool::Denoise | Tool::Resize) {
-        row = row.child(tool_button("apply", "適用", true, cx, |this, _ev, _w, cx| {
-            this.apply_param_tool(cx);
-        }));
+    let apply_label = if this.tool == Tool::ColorMatch {
+        "適用（強める）"
+    } else {
+        "適用"
+    };
+    if matches!(
+        this.tool,
+        Tool::Deskew | Tool::Level | Tool::Denoise | Tool::Resize | Tool::ColorMatch
+    ) {
+        row = row.child(
+            tool_button("apply", apply_label, true, cx, |this, _ev, _w, cx| {
+                if this.tool == Tool::ColorMatch {
+                    this.apply_color_match(cx);
+                } else {
+                    this.apply_param_tool(cx);
+                }
+            }),
+        );
     }
     row = row.child(div().flex_1());
     if let Some(status) = &this.status {
