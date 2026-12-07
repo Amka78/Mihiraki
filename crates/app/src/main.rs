@@ -761,15 +761,18 @@ impl SpreadWindow {
     }
 
     /// フリーハンド描画を正規化座標の多角形へ確定する（アンカーページ基準）。
-    /// アンカーページ外へ出た頂点は無視する。頂点が 3 未満なら範囲をクリアする。
+    /// アンカーページ外へ出た頂点は無視する。頂点が 3 未満なら範囲をクリアし、
+    /// 無効だったことをステータスで知らせる（何も囲えていないと分かるように）。
     fn finalize_color_poly(&mut self, fh: &FreehandState, window: &mut Window) {
         let Some(id) = self.page_at(fh.page_index) else {
             self.color_poly = None;
+            self.status = Some("範囲が確定できませんでした（ページ上で囲ってください）".to_string());
             return;
         };
         let (w, h) = self.page_render_dims(id);
         if w == 0 || h == 0 {
             self.color_poly = None;
+            self.status = Some("範囲が確定できませんでした（ページ上で囲ってください）".to_string());
             return;
         }
         let mut pts = Vec::new();
@@ -788,11 +791,15 @@ impl SpreadWindow {
                 points: pts,
             });
             self.status = Some(format!(
-                "範囲を指定（{} 頂点）。「適用（強める）」で基点色へ近づけます",
+                "範囲を指定（{} 頂点、緑の囲い）。「適用（強める）」で基点色へ近づけます",
                 n
             ));
         } else {
             self.color_poly = None;
+            self.status = Some(format!(
+                "範囲が小さすぎるかページの外で、囲いとして無効です（{} 頂点）。もう一度ドラッグしてください",
+                n
+            ));
         }
     }
 
@@ -978,6 +985,8 @@ impl SpreadWindow {
             // 地色統一: クリック（基点色サンプル）とドラッグ（範囲指定）を mouse_up で判別する
             Tool::ColorMatch => {
                 if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                    // 新しい範囲を描き直すため、確定済みの囲いを一旦消す
+                    self.color_poly = None;
                     self.freehand = Some(FreehandState {
                         page_index: index,
                         points: vec![ev.position],
@@ -1754,7 +1763,9 @@ fn canvas(
         row = row.child(page_tile(*index, rect.clone(), image, selected));
     }
 
-    // 地色統一: フリーハンド範囲の表示（描画中は頂点列、確定後はアンカーページのタイルへ写像）
+    // 地色統一: フリーハンド範囲の表示。
+    // 描画中はアクセント色（青）の開いた折れ線、確定後は緑の閉じた輪郭（終点→始点も補間）で区別する。
+    const COLOR_OK: u32 = 0x3fb950;
     if this.tool == Tool::ColorMatch {
         if let Some(fh) = &this.freehand {
             let mut pts: Vec<(f32, f32)> = fh
@@ -1763,7 +1774,7 @@ fn canvas(
                 .map(|p| (f32::from(p.x), f32::from(p.y) - HEADER_H))
                 .collect();
             pts.push((f32::from(fh.current.x), f32::from(fh.current.y) - HEADER_H));
-            row = row.child(poly_vertex_dots(&pts));
+            row = row.child(poly_vertex_dots(&pts, ACCENT, 3.0, false));
         } else if let Some(poly) = &this.color_poly {
             if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == poly.page_index) {
                 let pts: Vec<(f32, f32)> = poly
@@ -1776,7 +1787,7 @@ fn canvas(
                         )
                     })
                     .collect();
-                row = row.child(poly_vertex_dots(&pts));
+                row = row.child(poly_vertex_dots(&pts, COLOR_OK, 4.0, true));
             }
         }
     }
@@ -1805,19 +1816,37 @@ fn crop_overlay(drag: &DragState) -> impl IntoElement {
         .bg(rgba(0x4f9cf933))
 }
 
-/// 地色統一の範囲表示: キャンバス座標の頂点列をドットで描く（描画中は折れ線、確定後は輪郭）
-fn poly_vertex_dots(points_canvas: &[(f32, f32)]) -> impl IntoElement {
+/// 地色統一の範囲表示: キャンバス座標の頂点列をドットで描く。
+/// 描画中（closed = false）は開いた折れ線、確定後（closed = true）は
+/// 終点 → 始点を補間して閉じた輪郭に見せる。
+fn poly_vertex_dots(points_canvas: &[(f32, f32)], color: u32, dot_px: f32, closed: bool) -> impl IntoElement {
     let mut wrap = div().absolute().left(px(0.0)).top(px(0.0));
-    for &(x, y) in points_canvas {
+    let mut pts: Vec<(f32, f32)> = points_canvas.to_vec();
+    if closed && pts.len() >= 2 {
+        // 閉じる辺（最後の頂点 → 最初の頂点）を一定間隔で補間してドットを足す
+        if let (Some(&first), Some(&last)) = (pts.first(), pts.last()) {
+            let (dx, dy) = (last.0 - first.0, last.1 - first.1);
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 0.0 {
+                let count = (len / PULL_VERTEX_STEP).ceil().max(1.0) as usize;
+                for k in 1..count {
+                    let t = k as f32 / count as f32;
+                    pts.push((first.0 + dx * t, first.1 + dy * t));
+                }
+            }
+        }
+    }
+    let r = dot_px / 2.0;
+    for &(x, y) in &pts {
         wrap = wrap.child(
             div()
                 .absolute()
-                .left(px(x - 1.5))
-                .top(px(y - 1.5))
-                .w(px(3.0))
-                .h(px(3.0))
+                .left(px(x - r))
+                .top(px(y - r))
+                .w(px(dot_px))
+                .h(px(dot_px))
                 .rounded_full()
-                .bg(rgb(ACCENT)),
+                .bg(rgb(color)),
         );
     }
     wrap
@@ -2314,12 +2343,15 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 })
                 .child(div().w(px(12.0)))
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("範囲"))
-                .child(div().text_xs().text_color(rgb(FG)).child(
-                    match &this.color_poly {
-                        Some(p) if p.points.len() >= 3 => format!("{} 頂点", p.points.len()),
-                        _ => "未指定".to_string(),
-                    },
-                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(if this.color_poly.is_some() { 0x3fb950 } else { FG_DIM }))
+                        .child(match &this.color_poly {
+                            Some(p) if p.points.len() >= 3 => format!("{} 頂点（有効）", p.points.len()),
+                            _ => "未指定".to_string(),
+                        }),
+                )
                 .child(
                     div()
                         .text_xs()
