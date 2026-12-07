@@ -184,6 +184,8 @@ struct ColorPoly {
 enum ColorToolMode {
     /// ページをクリックすると基点色をサンプルする
     BaseColor,
+    /// ページをクリックすると除外色を追加する（複数可。この色に近い画素は引き寄せない）
+    ExcludeColor,
     /// ページ上をドラッグすると適用範囲を指定する
     Range,
 }
@@ -254,8 +256,12 @@ struct SpreadWindow {
     base_color: Option<[u8; 3]>,
     /// 地色統一: 確定済みの適用範囲（正規化座標）
     color_poly: Option<ColorPoly>,
-    /// 地色統一: 現在の作業モード（基点色サンプル / 範囲指定）
+    /// 地色統一: 現在の作業モード（基点色サンプル / 除外色 / 範囲指定）
     color_mode: ColorToolMode,
+    /// 地色統一: 除外色一覧（複数可。適用時に op へスナップショットされる）
+    exclude_colors: Vec<[u8; 3]>,
+    /// 地色統一: 現在の範囲に適用した回数（新しく範囲を指定すると 0 に戻る）
+    color_applied: u32,
     /// クリックで選択中のページ index（単独表示・基準ページの切替対象）
     selected: Option<usize>,
     /// 画像の表示方法
@@ -348,6 +354,8 @@ impl SpreadWindow {
             base_color: None,
             color_poly: None,
             color_mode: ColorToolMode::BaseColor,
+            exclude_colors: Vec::new(),
+            color_applied: 0,
             selected: None,
             fit_mode: ImageFitMode::FitWindow,
             fit_basis: None,
@@ -759,17 +767,22 @@ impl SpreadWindow {
 
     // ---- 地色統一（基点色 + フリーハンド範囲） ----
 
+    /// ウィンドウ座標の画素色を読み取る（表示中のレンダリング結果から）。
+    fn sample_color_at(&mut self, pos: Point<Pixels>, window: &mut Window) -> Option<[u8; 3]> {
+        let (index, x, y) = self.point_to_image(pos, window)?;
+        let id = self.page_at(index)?;
+        let img = self.book.render_page(id)?;
+        let p = img.get_pixel(x, y);
+        Some([p[0], p[1], p[2]])
+    }
+
     /// クリック位置の画素を基点色としてサンプルする。
     fn sample_base_color(&mut self, pos: Point<Pixels>, window: &mut Window) {
-        let Some((index, x, y)) = self.point_to_image(pos, window) else { return };
-        let Some(id) = self.page_at(index) else { return };
-        let Some(img) = self.book.render_page(id) else { return };
-        let p = img.get_pixel(x, y);
-        self.base_color = Some([p[0], p[1], p[2]]);
-        self.status = Some(format!(
-            "基点色を選択: #{:02X}{:02X}{:02X}",
-            p[0], p[1], p[2]
-        ));
+        let Some([r, g, b]) = self.sample_color_at(pos, window) else {
+            return;
+        };
+        self.base_color = Some([r, g, b]);
+        self.status = Some(format!("基点色を選択: #{r:02X}{g:02X}{b:02X}"));
     }
 
     /// フリーハンド描画を正規化座標の多角形へ確定する（アンカーページ基準）。
@@ -802,12 +815,15 @@ impl SpreadWindow {
                 page_index: fh.page_index,
                 points: pts,
             });
+            // 新しい範囲を指定したので、適用値（累計適用回数）は 0 から始める
+            self.color_applied = 0;
             self.status = Some(format!(
                 "範囲を指定（{} 頂点、緑の囲い）。「適用（強める）」で基点色へ近づけます",
                 n
             ));
         } else {
             self.color_poly = None;
+            self.color_applied = 0;
             self.status = Some(format!(
                 "範囲が小さすぎるかページの外で、囲いとして無効です（{} 頂点）。もう一度ドラッグしてください",
                 n
@@ -817,14 +833,15 @@ impl SpreadWindow {
 
     /// 「適用（強める）」: 基点色 + 範囲で PullToBase を 1 ステップ適用する（強度 PULL_BASE_STEP）。
     /// 押すたびに履歴へ 1 件追加され、範囲内の色が基点色へ収束する。
+    /// 除外色は適用時点の一覧を op へスナップショットする（後から変えても適用済み履歴は変わらない）。
     fn apply_color_match(&mut self, cx: &mut Context<Self>) {
         let Some(base) = self.base_color else {
-            self.status = Some("ページをクリックして基点色を選択してください".to_string());
+            self.status = Some("「基点色を設定」で基点色を選択してください".to_string());
             cx.notify();
             return;
         };
         let Some(poly) = self.color_poly.clone() else {
-            self.status = Some("ドラッグして適用範囲を指定してください".to_string());
+            self.status = Some("「範囲を指定」で適用範囲を指定してください".to_string());
             cx.notify();
             return;
         };
@@ -832,7 +849,10 @@ impl SpreadWindow {
             base,
             poly: poly.points,
             strength: PULL_BASE_STEP,
+            exclude: self.exclude_colors.clone(),
         });
+        // 現在の範囲への適用回数を数える（新しい範囲を指定すると 0 に戻る）
+        self.color_applied += 1;
         cx.notify();
     }
 
@@ -994,11 +1014,23 @@ impl SpreadWindow {
                     self.apply_spot(index, x, y, cx);
                 }
             }
-            // 地色統一: モードで操作を分ける。基点色モードはクリックでサンプル、
+            // 地色統一: モードで操作を分ける。基点色/除外色モードはクリックで色を選択、
             // 範囲モードはドラッグでフリーハンド範囲を指定（誤って色がずれるのを防ぐ）
             Tool::ColorMatch => match self.color_mode {
                 ColorToolMode::BaseColor => {
                     self.sample_base_color(ev.position, window);
+                    cx.notify();
+                }
+                ColorToolMode::ExcludeColor => {
+                    if let Some(color) = self.sample_color_at(ev.position, window) {
+                        if !self.exclude_colors.contains(&color) {
+                            self.exclude_colors.push(color);
+                        }
+                        self.status = Some(format!(
+                            "除外色を追加: #{:02X}{:02X}{:02X}（この色に近い画素は引き寄せない）",
+                            color[0], color[1], color[2]
+                        ));
+                    }
                     cx.notify();
                 }
                 ColorToolMode::Range => {
@@ -1295,6 +1327,8 @@ impl SpreadWindow {
         self.base_color = None;
         self.color_poly = None;
         self.color_mode = ColorToolMode::BaseColor;
+        self.exclude_colors.clear();
+        self.color_applied = 0;
         self.scope = ApplyScope::Visible;
         self.tool = Tool::Rotate;
         self.params = ParamState::default();
@@ -2335,10 +2369,15 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("px"));
         }
         Tool::ColorMatch => {
-            // モードを明示的に切り替える（基点色の誤サンプル防止）
+            // モードを明示的に切り替える（基点色/除外色の誤サンプル防止）
             row = row
                 .child(tool_button("cm-mode-color", "基点色を設定", this.color_mode == ColorToolMode::BaseColor, cx, |this, _ev, _w, cx| {
                     this.color_mode = ColorToolMode::BaseColor;
+                    this.freehand = None;
+                    cx.notify();
+                }))
+                .child(tool_button("cm-mode-exclude", "除外色を設定", this.color_mode == ColorToolMode::ExcludeColor, cx, |this, _ev, _w, cx| {
+                    this.color_mode = ColorToolMode::ExcludeColor;
                     this.freehand = None;
                     cx.notify();
                 }))
@@ -2374,11 +2413,46 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                         .text_xs()
                         .text_color(rgb(FG_DIM))
                         .child(match this.color_mode {
-                            ColorToolMode::BaseColor => "未選択（ページをクリックで色を選択）".to_string(),
-                            ColorToolMode::Range => "未選択（先に「基点色を設定」で色を選ぶ）".to_string(),
+                            ColorToolMode::BaseColor => "未選択（クリックで選択）".to_string(),
+                            _ => "未選択".to_string(),
                         })
                         .into_any_element(),
                 })
+                .child(div().w(px(12.0)))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("除外色"))
+                .child(if this.exclude_colors.is_empty() {
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("なし")
+                        .into_any_element()
+                } else {
+                    let mut wrap = div().flex().items_center().gap_1();
+                    for &[r, g, b] in this.exclude_colors.iter().take(6) {
+                        wrap = wrap.child(
+                            div()
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(0x000000))
+                                .bg(rgb((r as u32) << 16 | (g as u32) << 8 | b as u32)),
+                        );
+                    }
+                    if this.exclude_colors.len() > 6 {
+                        wrap = wrap.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(FG_DIM))
+                                .child(format!("+{}", this.exclude_colors.len() - 6)),
+                        );
+                    }
+                    wrap.into_any_element()
+                })
+                .child(tool_button("cm-exclude-clear", "クリア", false, cx, |this, _ev, _w, cx| {
+                    this.exclude_colors.clear();
+                    cx.notify();
+                }))
                 .child(div().w(px(12.0)))
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("範囲"))
                 .child(
@@ -2390,12 +2464,21 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                             _ => "未指定".to_string(),
                         }),
                 )
+                .child(div().w(px(12.0)))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("適用値"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FG))
+                        .child(format!("{}%", (this.color_applied * 25).min(100))),
+                )
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(FG_DIM))
                         .child(match this.color_mode {
-                            ColorToolMode::BaseColor => "（クリックは色の選択のみ。範囲は「範囲を指定」へ）".to_string(),
+                            ColorToolMode::BaseColor => "ページをクリックで基点色を選択".to_string(),
+                            ColorToolMode::ExcludeColor => "クリックで除外色を追加（この色は引き寄せない）".to_string(),
                             ColorToolMode::Range => "ページ上をドラッグで範囲指定".to_string(),
                         }),
                 );

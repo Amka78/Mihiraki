@@ -24,12 +24,19 @@ pub enum EditOp {
     Resize { width: u32, height: u32 },
     /// 地色統一: フリーハンド範囲（poly、正規化座標 0..1）内の全画素を
     /// 基点色 base へ strength だけ引き寄せる（pixel' = base*strength + pixel*(1-strength)）。
+    /// exclude に近い色の画素（除外色）は引き寄せない。
     PullToBase {
         base: [u8; 3],
         poly: Vec<(f32, f32)>,
         strength: f32,
+        /// 除外色（複数可）。この色に近い画素は適用値を上げても変化しない。
+        #[serde(default)]
+        exclude: Vec<[u8; 3]>,
     },
 }
+
+/// 除外色とみなす色差のしきい値（各 RGB チャンネルの差の最大値がこの値以内）。
+const PULL_EXCLUDE_TOL: u8 = 48;
 
 impl EditOp {
     /// UI 表示用のラベル。
@@ -100,18 +107,25 @@ impl EditOp {
                     );
                 }
             }
-            EditOp::PullToBase { base, poly, strength } => {
-                apply_pull_to_base(img, *base, poly, *strength);
+            EditOp::PullToBase { base, poly, strength, exclude } => {
+                apply_pull_to_base(img, *base, poly, *strength, exclude);
             }
         }
     }
 }
 
-/// 地色統一: 正規化座標の多角形（poly）内の全画素を base へ strength だけ引き寄せる。
+/// 地色統一: 正規化座標の多角形（poly）内の画素を base へ strength だけ引き寄せる。
+/// 除外色（exclude のいずれかに各チャンネル差 PULL_EXCLUDE_TOL 以内）の画素は変化しない。
 ///
 /// 効率のため、まず多角形をページ寸法にスケールしてバウンディングボックスを取り、
 /// 走査線ごとに辺との交差を数えて範囲内外を判定する（画素ごとの内外判定はしない）。
-fn apply_pull_to_base(img: &mut DynamicImage, base: [u8; 3], poly: &[(f32, f32)], strength: f32) {
+fn apply_pull_to_base(
+    img: &mut DynamicImage,
+    base: [u8; 3],
+    poly: &[(f32, f32)],
+    strength: f32,
+    exclude: &[[u8; 3]],
+) {
     if poly.len() < 3 || strength <= 0.0 {
         return;
     }
@@ -183,6 +197,10 @@ fn apply_pull_to_base(img: &mut DynamicImage, base: [u8; 3], poly: &[(f32, f32)]
             let px = (x0 + k as i64) as u32;
             let py = y as u32;
             let p = rgba.get_pixel(px, py);
+            // 除外色に近い画素は引き寄せない（適用値を上げても変わらない）
+            if is_excluded([p[0], p[1], p[2]], exclude) {
+                continue;
+            }
             let mut out = [0u8; 4];
             for c in 0..3 {
                 out[c] = ((base[c] as f32) * strength + p[c] as f32 * (1.0 - strength))
@@ -197,6 +215,15 @@ fn apply_pull_to_base(img: &mut DynamicImage, base: [u8; 3], poly: &[(f32, f32)]
 }
 
 const RGBA_WHITE: image::Rgba<u8> = image::Rgba([255, 255, 255, 255]);
+
+/// 画素が除外色（いずれかに各チャンネル差 PULL_EXCLUDE_TOL 以内）かどうか。
+fn is_excluded(pixel: [u8; 3], exclude: &[[u8; 3]]) -> bool {
+    exclude.iter().any(|e| {
+        pixel[0].abs_diff(e[0]) <= PULL_EXCLUDE_TOL
+            && pixel[1].abs_diff(e[1]) <= PULL_EXCLUDE_TOL
+            && pixel[2].abs_diff(e[2]) <= PULL_EXCLUDE_TOL
+    })
+}
 
 /// 各チャンネル独立のメディアンフィルタ（image 0.25 には median_filter が無いため自前）。
 /// 窓は (2*radius+1)²、境界は窓内の有効ピクセルのみで中央値を取る。
@@ -344,6 +371,7 @@ mod tests {
             base: [255, 255, 255],
             poly: poly.clone(),
             strength: 0.5,
+            exclude: vec![],
         }
         .apply(&mut img);
         let rgb = img.to_rgb8();
@@ -363,6 +391,7 @@ mod tests {
             base: [255, 255, 255],
             poly,
             strength: 0.25,
+            exclude: vec![],
         };
         // 1 回目: 100*0.75 + 255*0.25 = 138.75 → 139
         op.apply(&mut img);
@@ -388,6 +417,7 @@ mod tests {
                 base: [250, 250, 250],
                 poly: poly.clone(),
                 strength: 1.0,
+                exclude: vec![],
             }
             .apply(&mut img);
             let rgb = img.to_rgb8();
@@ -405,9 +435,74 @@ mod tests {
             base: [255, 255, 255],
             poly: vec![(0.0, 0.0), (1.0, 1.0)],
             strength: 1.0,
+            exclude: vec![],
         }
         .apply(&mut img);
         assert_eq!(img.to_rgb8().get_pixel(0, 0), &Rgb([7, 7, 7]));
+    }
+
+    #[test]
+    fn pull_to_base_respects_exclude_colors() {
+        // 範囲全体を白へ 100% 引き寄せても、除外色（黒）の画素は変化しない
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_fn(8, 8, |x, _| {
+            // 左半分は黒（除外対象）、右半分は濃いグレー（引き寄せ対象）
+            let v = if x < 4 { 0 } else { 90 };
+            Rgb([v, v, v])
+        }));
+        let poly = vec![(0.0f32, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        EditOp::PullToBase {
+            base: [255, 255, 255],
+            poly,
+            strength: 1.0,
+            exclude: vec![[0, 0, 0]],
+        }
+        .apply(&mut img);
+        let rgb = img.to_rgb8();
+        // 黒（除外色）は完全にそのまま
+        assert_eq!(rgb.get_pixel(0, 0), &Rgb([0, 0, 0]));
+        assert_eq!(rgb.get_pixel(3, 7), &Rgb([0, 0, 0]));
+        // 90 は黒から離れているので引き寄せられる（→ 255）
+        assert_eq!(rgb.get_pixel(4, 0), &Rgb([255, 255, 255]));
+        assert_eq!(rgb.get_pixel(7, 7), &Rgb([255, 255, 255]));
+    }
+
+    #[test]
+    fn pull_to_base_exclude_tolerance_and_multiple_colors() {
+        // 複数の除外色があり、しきい値（各チャンネル ±48）付近で判定が切り替わる
+        let is_ex = |c: [u8; 3], ex: &[[u8; 3]]| is_excluded(c, ex);
+        // 除外色 [100, 0, 0] に対してチャンネル差 48 までが除外、49 は対象
+        assert!(is_ex([148, 0, 0], &[[100, 0, 0]]));
+        assert!(is_ex([100, 48, 48], &[[100, 0, 0]]));
+        assert!(!is_ex([149, 0, 0], &[[100, 0, 0]]));
+        assert!(!is_ex([100, 49, 0], &[[100, 0, 0]]));
+        // 複数除外色: どれかに近ければ除外
+        assert!(is_ex([200, 200, 200], &[[100, 100, 100], [200, 200, 200]]));
+        assert!(!is_ex([200, 200, 40], &[[100, 100, 100], [200, 200, 200]]));
+    }
+
+    #[test]
+    fn pull_to_base_exclude_holds_against_repeated_apply() {
+        // 適用値を上げても（複数回適用しても）除外画素は動かない
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_fn(4, 4, |x, _| {
+            let v = if x < 2 { 20 } else { 200 };
+            Rgb([v, v, v])
+        }));
+        let poly = vec![(0.0f32, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        let op = EditOp::PullToBase {
+            base: [255, 255, 255],
+            poly: poly.clone(),
+            strength: 0.5,
+            exclude: vec![[20, 20, 20]],
+        };
+        for _ in 0..3 {
+            op.apply(&mut img);
+        }
+        let rgb = img.to_rgb8();
+        // 除外色 20 は何度適用しても変化しない
+        assert_eq!(rgb.get_pixel(0, 0), &Rgb([20, 20, 20]));
+        // 200 は白へほぼ収束
+        let v = rgb.get_pixel(3, 0)[0];
+        assert!(v > 240, "3 回適用で白に寄っている: {v}");
     }
 
     #[test]
