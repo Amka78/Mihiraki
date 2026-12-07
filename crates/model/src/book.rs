@@ -9,6 +9,30 @@ use crate::ops::EditOp;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PageId(pub u64);
 
+/// 凍結（履歴の焼き込み）前に退避した元状態。
+///
+/// 凍結時、ページの source・bytes・history がそのまま移動してくる
+/// （コピーはしない）。`unfreeze` でこれらを戻せば、焼き込み前の状態が
+/// 履歴ごと完全に復元される。複数回の凍結はスタック（後入れ先出し）。
+#[derive(Debug, Clone)]
+pub struct FreezeLayer {
+    pub(crate) source: DynamicImage,
+    pub(crate) bytes: Option<Vec<u8>>,
+    pub(crate) history: EditHistory,
+}
+
+impl FreezeLayer {
+    /// 読み込み元バイト列（保存時の無劣化書き出し用）。
+    pub fn bytes(&self) -> Option<&[u8]> {
+        self.bytes.as_deref()
+    }
+
+    /// 凍結前の履歴（アプリ再起動後も undo できるよう .miho に保存する）。
+    pub fn history(&self) -> &EditHistory {
+        &self.history
+    }
+}
+
 /// 1 ページ = 元画像 + 非破壊編集履歴。元画像は決して書き換えない。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Page {
@@ -22,6 +46,9 @@ pub struct Page {
     /// 見開き表示で単独ページとして扱うか（表紙・挿絵の 1 枚差しなど）
     #[serde(default)]
     single_display: bool,
+    /// 凍結で退避した元状態のスタック（unfreeze で戻す）。保存は project モジュールが行う。
+    #[serde(skip, default)]
+    freeze_layers: Vec<FreezeLayer>,
 }
 
 impl Page {
@@ -32,6 +59,7 @@ impl Page {
             source_bytes: None,
             history: EditHistory::new(),
             single_display: false,
+            freeze_layers: Vec::new(),
         }
     }
 
@@ -43,6 +71,7 @@ impl Page {
             source_bytes: Some(source_bytes),
             history: EditHistory::new(),
             single_display: false,
+            freeze_layers: Vec::new(),
         }
     }
 
@@ -109,6 +138,64 @@ impl Page {
             op.apply(&mut img);
         }
         img
+    }
+
+    // ---- 凍結（履歴の焼き込み） ----
+
+    /// 焼き込む履歴があるか（適用中の操作が 1 件以上あるか）。
+    pub fn can_freeze(&self) -> bool {
+        !self.history.applied().is_empty()
+    }
+
+    /// 戻せる凍結レイヤーがあるか。
+    pub fn can_unfreeze(&self) -> bool {
+        !self.freeze_layers.is_empty()
+    }
+
+    /// 凍結レイヤー一覧（.miho 保存用）。
+    pub fn freeze_layers(&self) -> &[FreezeLayer] {
+        &self.freeze_layers
+    }
+
+    /// プロジェクト復元用: 凍結レイヤーを追加する（source は bytes からデコード済み）。
+    pub fn add_freeze_layer(
+        &mut self,
+        source: DynamicImage,
+        bytes: Option<Vec<u8>>,
+        history: EditHistory,
+    ) {
+        self.freeze_layers.push(FreezeLayer {
+            source,
+            bytes,
+            history,
+        });
+    }
+
+    /// 凍結: 現在の (元画像, バイト列, 履歴) をレイヤーへ退避し、焼き込み結果へ差し替える。
+    /// 履歴が空（適用中の操作なし）なら何もせず false。
+    pub fn freeze_with(&mut self, new_source: DynamicImage, new_bytes: Option<Vec<u8>>) -> bool {
+        if self.history.applied().is_empty() {
+            return false;
+        }
+        self.freeze_layers.push(FreezeLayer {
+            source: std::mem::replace(&mut self.source, new_source),
+            bytes: self.source_bytes.take(),
+            history: std::mem::take(&mut self.history),
+        });
+        self.source_bytes = new_bytes;
+        true
+    }
+
+    /// 最後の凍結を戻す: 焼き込み前の (元画像, バイト列, 履歴) を完全復元する。
+    /// レイヤーが無ければ false。
+    pub fn unfreeze(&mut self) -> bool {
+        let Some(layer) = self.freeze_layers.pop() else {
+            return false;
+        };
+        self.source = layer.source;
+        self.source_bytes = layer.bytes;
+        self.history = layer.history;
+        true
     }
 }
 
@@ -350,5 +437,80 @@ mod tests {
         // 枠より小さい画像は拡大しない
         let small = book.add_page(page_img(10, 10, [0, 0, 0]));
         assert_eq!((book.render_thumb(small, 100, 100).unwrap().width(), book.render_thumb(small, 100, 100).unwrap().height()), (10, 10));
+    }
+
+    #[test]
+    fn freeze_bakes_history_and_unfreeze_restores_everything() {
+        let mut book = Book::new("t");
+        let id = book.add_page(page_img(20, 30, [10, 20, 30]));
+        book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
+        book.apply_op(id, EditOp::Denoise { strength: 2 });
+
+        // 凍結前: 履歴 2 件・回転で寸法が入れ替わる
+        let before = book.render_page(id).unwrap().clone();
+        assert_eq!((before.width(), before.height()), (30, 20));
+        assert!(book.page(id).unwrap().can_freeze());
+        assert!(!book.page(id).unwrap().can_unfreeze());
+
+        // 凍結: 焼き込み結果が source になり、履歴が空になる
+        assert!(book.page_mut(id).unwrap().freeze_with(before.clone(), None));
+        let page = book.page(id).unwrap();
+        assert_eq!((page.source().width(), page.source().height()), (30, 20));
+        assert!(!page.can_freeze());
+        assert!(page.can_unfreeze());
+        assert_eq!(page.history().applied().len(), 0);
+        assert_eq!(page.freeze_layers().len(), 1);
+        // 焼き込み結果が render そのまま
+        assert_eq!(book.render_page(id).unwrap().width(), 30);
+
+        // 凍結を戻す: 元画像・バイト列・履歴が完全に復元される
+        assert!(book.page_mut(id).unwrap().unfreeze());
+        let page = book.page(id).unwrap();
+        assert_eq!((page.source().width(), page.source().height()), (20, 30));
+        assert_eq!(page.history().applied().len(), 2);
+        assert!(!page.can_unfreeze());
+        // 履歴も戻るので undo が効く
+        assert!(book.undo(id));
+        assert!(book.undo(id));
+        assert_eq!(book.render_page(id).unwrap().width(), 20);
+    }
+
+    #[test]
+    fn freeze_with_empty_history_is_noop() {
+        let mut book = Book::new("t");
+        let id = book.add_page(page_img(4, 4, [1, 2, 3]));
+        assert!(!book.page(id).unwrap().can_freeze());
+        assert!(!book.page_mut(id).unwrap().freeze_with(page_img(9, 9, [0, 0, 0]), None));
+        // source は差し替わらない
+        assert_eq!(book.page(id).unwrap().source().width(), 4);
+        assert!(!book.page(id).unwrap().can_unfreeze());
+    }
+
+    #[test]
+    fn freeze_layers_are_lifo_and_preserve_bytes() {
+        let mut book = Book::new("t");
+        let mut jpeg = Vec::new();
+        page_img(6, 6, [9, 9, 9])
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let id = book.add_page_with_bytes(page_img(6, 6, [9, 9, 9]), jpeg.clone());
+        book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
+        let first_render = book.page(id).unwrap().render();
+        assert!(book.page_mut(id).unwrap().freeze_with(first_render, None));
+        book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
+        let second_render = book.page(id).unwrap().render();
+        assert!(book.page_mut(id).unwrap().freeze_with(second_render, None));
+        assert_eq!(book.page(id).unwrap().freeze_layers().len(), 2);
+
+        // LIFO: 1 回目は 2 つ目のレイヤー（2 回目の凍結前の状態）
+        assert!(book.page_mut(id).unwrap().unfreeze());
+        assert_eq!(book.page(id).unwrap().history().applied().len(), 1);
+        assert!(book.page(id).unwrap().can_unfreeze());
+        // 2 回目で最初のレイヤーへ戻る（元バイト列も復元される）
+        assert!(book.page_mut(id).unwrap().unfreeze());
+        let page = book.page(id).unwrap();
+        assert_eq!(page.history().applied().len(), 1);
+        assert_eq!(page.source_bytes().unwrap(), jpeg);
+        assert!(!page.can_unfreeze());
     }
 }

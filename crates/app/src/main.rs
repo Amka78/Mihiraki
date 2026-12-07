@@ -19,7 +19,8 @@ use gpui::{
 };
 use model::book::{Book, PageId};
 use model::export::{
-    ExportError, ExportFormat, ExportImageFormat, ExportOptions, export_book_snapshot,
+    ExportError, ExportFormat, ExportImageFormat, ExportOptions, FreezeResult, compute_freeze,
+    export_book_snapshot,
 };
 use model::load::{load_book_from, load_book_from_args};
 use model::ops::EditOp;
@@ -92,10 +93,26 @@ impl Tool {
 /// 編集操作の適用範囲
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ApplyScope {
-    /// 表示中のページだけ
+    /// 見開きの左ページ（単ページ表示中は選択不可・非表示）
+    Left,
+    /// 見開きの右ページ（単ページ表示中は選択不可・非表示）
+    Right,
+    /// 表示中のページだけ（見開き 2 枚、または単ページ 1 枚）
     Visible,
     /// 全ページ
     All,
+}
+
+/// 凍結（履歴焼き込み）の状態表示。
+enum FreezeState {
+    /// 未実行
+    Idle,
+    /// バックグラウンドで焼き込み計算中。進捗は共有カウンタから読む。
+    Running(Arc<Mutex<ExportProgress>>),
+    /// 完了メッセージ
+    Done(String),
+    /// 失敗メッセージ
+    Err(String),
 }
 
 /// 画像の表示方法
@@ -157,6 +174,8 @@ const HEADER_H: f32 = 44.0;
 const FOOTER_H: f32 = 30.0;
 const TOOLBAR_R1_H: f32 = 34.0;
 const TOOLBAR_PARAM_H: f32 = 30.0;
+/// 編集行（適用範囲 + 凍結）の高さ
+const TOOLBAR_EDIT_H: f32 = 30.0;
 /// 書き出し行の高さ
 const TOOLBAR_EXPORT_H: f32 = 30.0;
 /// 開くパネルの高さ
@@ -206,6 +225,8 @@ struct SpreadWindow {
     export_image_format: ExportImageFormat,
     /// 書き出し行の表示内容
     export_outcome: ExportOutcome,
+    /// 凍結（履歴焼き込み）の状態表示
+    freeze_state: FreezeState,
     /// 読み込み元ディレクトリ（書き出し先の基準）
     source_dir: Option<PathBuf>,
     /// 現在のプロジェクトファイル（.miho）。None なら未保存。
@@ -285,6 +306,7 @@ impl SpreadWindow {
             export_format: ExportFormat::Cbz,
             export_image_format: ExportImageFormat::Jpeg,
             export_outcome: ExportOutcome::Idle,
+            freeze_state: FreezeState::Idle,
             source_dir,
             current_project,
             open_panel: false,
@@ -482,6 +504,12 @@ impl SpreadWindow {
             ViewMode::Spread => ViewMode::Single,
             ViewMode::Single => ViewMode::Spread,
         };
+        // 単ページ表示では左右の概念が無いため、適用範囲を表示中へ戻す
+        if matches!(self.mode, ViewMode::Single)
+            && matches!(self.scope, ApplyScope::Left | ApplyScope::Right)
+        {
+            self.scope = ApplyScope::Visible;
+        }
         // 表示中のページを維持するよう、新しいスロット列の該当スロットへ移動する
         self.offset = self.slot_index_of(anchor);
     }
@@ -489,6 +517,12 @@ impl SpreadWindow {
     /// 現在の適用範囲のページ index 一覧
     fn scope_indices(&self) -> Vec<usize> {
         match self.scope {
+            ApplyScope::Left => self.current_slot().into_iter().take(1).collect(),
+            ApplyScope::Right => self
+                .current_slot()
+                .get(1)
+                .map(|&i| vec![i])
+                .unwrap_or_default(),
             ApplyScope::Visible => self.current_slot(),
             ApplyScope::All => (0..self.page_count()).collect(),
         }
@@ -508,6 +542,20 @@ impl SpreadWindow {
             return "—".to_string();
         }
         match self.scope {
+            ApplyScope::Left => {
+                if let Some(&i) = self.current_slot().first() {
+                    format!("左ページ p.{}", i + 1)
+                } else {
+                    "左ページ —".to_string()
+                }
+            }
+            ApplyScope::Right => {
+                if let Some(&i) = self.current_slot().get(1) {
+                    format!("右ページ p.{}", i + 1)
+                } else {
+                    "右ページ —".to_string()
+                }
+            }
             ApplyScope::Visible => {
                 let slot = self.current_slot();
                 if slot.len() == 2 {
@@ -693,6 +741,7 @@ impl SpreadWindow {
     /// ツールバー領域の合計高さ（パラメータ行 / 開くパネルの有無で変わる）
     fn toolbar_height(&self) -> f32 {
         TOOLBAR_R1_H
+            + TOOLBAR_EDIT_H
             + TOOLBAR_EXPORT_H
             + if self.tool.has_params() { TOOLBAR_PARAM_H } else { 0.0 }
             + if self.open_panel { TOOLBAR_OPEN_H } else { 0.0 }
@@ -924,6 +973,87 @@ impl SpreadWindow {
         .detach();
     }
 
+    // ---- 凍結（履歴の焼き込み / 戻し） ----
+
+    /// 「凍結」ボタン。適用範囲内の各ページについて、履歴を元画像へ焼き込み履歴を空にする。
+    /// 焼き込み前の状態（元画像・バイト列・履歴）はページ内に保持され、「凍結を戻す」で復元できる。
+    /// 焼き込み計算はバックグラウンドで行う（書き出しと同じ方式）。実行中に編集されたページは
+    /// 上書きを避けるためスキップして報告する。
+    fn do_freeze(&mut self, cx: &mut Context<SpreadWindow>) {
+        if matches!(self.freeze_state, FreezeState::Running(_)) {
+            return;
+        }
+        if self.page_count() == 0 {
+            self.freeze_state = FreezeState::Err("ページがありません".to_string());
+            cx.notify();
+            return;
+        }
+        let targets = self.scope_indices();
+        let has_work = targets
+            .iter()
+            .any(|&i| self.book.pages().get(i).is_some_and(|p| p.can_freeze()));
+        if targets.is_empty() || !has_work {
+            self.freeze_state = if targets.is_empty() {
+                FreezeState::Done("対象ページがありません".to_string())
+            } else {
+                FreezeState::Done("焼き込む履歴がありません".to_string())
+            };
+            cx.notify();
+            return;
+        }
+        // 軽量スナップショット（元バイト列 + 履歴）+ 適用時の編集検出用 revision を取る
+        let snapshot = self.book.export_snapshot();
+        let revisions: Vec<u64> = self.book.pages().iter().map(|p| p.revision()).collect();
+        let progress = Arc::new(Mutex::new(ExportProgress {
+            done: 0,
+            total: targets.len(),
+        }));
+        self.freeze_state = FreezeState::Running(progress.clone());
+        cx.notify();
+
+        let (done_tx, done_rx) = mpsc::channel::<Result<Vec<FreezeResult>, ExportError>>();
+        let progress2 = progress.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = compute_freeze(&snapshot, &targets, &mut |done, total| {
+                    *progress2.lock().unwrap() = ExportProgress { done, total };
+                });
+                let _ = done_tx.send(result);
+            })
+            .detach();
+        let this = cx.entity().downgrade();
+        App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
+            poll_freeze_apply(this, cx, revisions, progress, done_rx).await
+        })
+        .detach();
+    }
+
+    /// 「凍結を戻す」ボタン。適用範囲内の各ページの最後の凍結を取り消し、焼き込み前の
+    /// （元画像・バイト列・履歴）を完全復元する。履歴も戻るため凍結前の undo も再び使える。
+    fn do_unfreeze(&mut self, cx: &mut Context<SpreadWindow>) {
+        if matches!(self.freeze_state, FreezeState::Running(_)) {
+            return;
+        }
+        let mut restored = 0;
+        for i in self.scope_indices() {
+            let Some(id) = self.page_at(i) else { continue };
+            if self.book.page_mut(id).is_some_and(|p| p.unfreeze()) {
+                restored += 1;
+            }
+        }
+        if restored > 0 {
+            self.images.clear();
+            self.render_dims.clear();
+            self.thumbs.clear();
+        }
+        self.freeze_state = FreezeState::Done(if restored > 0 {
+            format!("{} ページの凍結を戻しました", restored)
+        } else {
+            "戻す凍結がありません".to_string()
+        });
+        cx.notify();
+    }
+
     // ---- 開く / 保存 ----
 
     /// パスを 1 冊の本として開く（ディレクトリ / 画像 / .cbz / .epub / .miho 自動判別）。
@@ -983,6 +1113,7 @@ impl SpreadWindow {
         self.tool = Tool::Rotate;
         self.params = ParamState::default();
         self.export_outcome = ExportOutcome::Idle;
+        self.freeze_state = FreezeState::Idle;
         let slots = self.slot_count();
         self.offset = self.offset.min(slots.saturating_sub(1));
         self.status = Some(message.to_string());
@@ -1204,6 +1335,89 @@ async fn poll_export_progress(
             if this
                 .update(&mut *cx, |this, cx| {
                     if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+    }
+}
+
+/// 凍結計算の完了待ちと適用（do_freeze の続き）。
+/// 完了したらメインスレッドでページへ適用する（source/bytes/history の移動のみ・高速）。
+/// スナップショット取得後に編集されたページ（revision 不一致）は上書きを避けてスキップする。
+async fn poll_freeze_apply(
+    this: gpui::WeakEntity<SpreadWindow>,
+    cx: &mut gpui::AsyncApp,
+    revisions: Vec<u64>,
+    progress: Arc<Mutex<ExportProgress>>,
+    done_rx: mpsc::Receiver<Result<Vec<FreezeResult>, ExportError>>,
+) {
+    let mut last_seen = (0usize, 0usize);
+    loop {
+        match done_rx.try_recv() {
+            Ok(Ok(results)) => {
+                let _ = this.update(&mut *cx, |this, cx| {
+                    let mut applied = 0;
+                    let mut skipped = 0;
+                    for r in results {
+                        let Some(&page_rev) = revisions.get(r.index) else { continue };
+                        let Some(id) = this.page_at(r.index) else { continue };
+                        if this.book.pages().get(r.index).map(|p| p.revision()) != Some(page_rev) {
+                            skipped += 1;
+                            continue;
+                        }
+                        if this
+                            .book
+                            .page_mut(id)
+                            .is_some_and(|p| p.freeze_with(r.source, Some(r.bytes)))
+                        {
+                            applied += 1;
+                        }
+                    }
+                    if applied > 0 {
+                        // 焼き込みで source が差し替わり revision が巻き戻るため表示キャッシュを全消しする
+                        this.images.clear();
+                        this.render_dims.clear();
+                        this.thumbs.clear();
+                    }
+                    let mut msg = format!("{} ページを凍結", applied);
+                    if skipped > 0 {
+                        msg.push_str(&format!("（{} ページは編集されたためスキップ）", skipped));
+                    }
+                    if applied == 0 {
+                        msg = "焼き込む履歴がありません".to_string();
+                    }
+                    this.freeze_state = FreezeState::Done(msg);
+                    cx.notify();
+                });
+                break;
+            }
+            Ok(Err(e)) => {
+                let _ = this.update(&mut *cx, |this, cx| {
+                    this.freeze_state = FreezeState::Err(format!("凍結に失敗: {e}"));
+                    cx.notify();
+                });
+                break;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => break,
+        }
+        let current = {
+            let p = progress.lock().unwrap();
+            (p.done, p.total)
+        };
+        if current != last_seen {
+            last_seen = current;
+            if this
+                .update(&mut *cx, |this, cx| {
+                    if matches!(this.freeze_state, FreezeState::Running(_)) {
                         cx.notify();
                     }
                 })
@@ -1662,34 +1876,102 @@ fn param_value(text: String) -> impl IntoElement {
         .child(text)
 }
 
-/// 適用範囲の選択（表示中 / 全ページ）
-fn scope_control(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
-    div()
+/// 編集行: 適用範囲（左/右/表示中/全ページ、単ページ表示中は左/右を非表示）+ 凍結 / 凍結を戻す。
+/// 凍結は選択中の適用範囲に従う（実行中は無効化・進捗を右端に表示）。
+fn edit_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let in_spread = matches!(this.mode, ViewMode::Spread);
+    let mut row = div()
         .flex()
         .flex_row()
         .items_center()
-        .gap_1()
-        .child(div().text_xs().text_color(rgb(FG_DIM)).child("適用範囲"))
-        .child(tool_button(
-            "scope-vis",
-            "表示中",
-            this.scope == ApplyScope::Visible,
-            cx,
-            |this, _ev, _w, cx| {
-                this.scope = ApplyScope::Visible;
+        .gap_2()
+        .px_3()
+        .h(px(TOOLBAR_EDIT_H))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("適用範囲"));
+
+    if in_spread {
+        row = row
+            .child(tool_button("scope-left", "左", this.scope == ApplyScope::Left, cx, |this, _ev, _w, cx| {
+                if matches!(this.freeze_state, FreezeState::Running(_)) {
+                    return;
+                }
+                this.scope = ApplyScope::Left;
+                this.freeze_state = FreezeState::Idle;
                 cx.notify();
-            },
-        ))
-        .child(tool_button(
-            "scope-all",
-            "全ページ",
-            this.scope == ApplyScope::All,
-            cx,
-            |this, _ev, _w, cx| {
-                this.scope = ApplyScope::All;
+            }))
+            .child(tool_button("scope-right", "右", this.scope == ApplyScope::Right, cx, |this, _ev, _w, cx| {
+                if matches!(this.freeze_state, FreezeState::Running(_)) {
+                    return;
+                }
+                this.scope = ApplyScope::Right;
+                this.freeze_state = FreezeState::Idle;
                 cx.notify();
-            },
-        ))
+            }));
+    }
+    row = row
+        .child(tool_button("scope-vis", "表示中", this.scope == ApplyScope::Visible, cx, |this, _ev, _w, cx| {
+            if matches!(this.freeze_state, FreezeState::Running(_)) {
+                return;
+            }
+            this.scope = ApplyScope::Visible;
+            this.freeze_state = FreezeState::Idle;
+            cx.notify();
+        }))
+        .child(tool_button("scope-all", "全ページ", this.scope == ApplyScope::All, cx, |this, _ev, _w, cx| {
+            if matches!(this.freeze_state, FreezeState::Running(_)) {
+                return;
+            }
+            this.scope = ApplyScope::All;
+            this.freeze_state = FreezeState::Idle;
+            cx.notify();
+        }))
+        .child(div().w(px(10.0)))
+        .child(tool_button("freeze", "凍結", false, cx, |this, _ev, _w, cx| {
+            this.do_freeze(cx);
+            cx.notify();
+        }))
+        .child(tool_button("unfreeze", "凍結を戻す", false, cx, |this, _ev, _w, cx| {
+            this.do_unfreeze(cx);
+            cx.notify();
+        }))
+        .child(div().w(px(8.0)))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(FG_DIM))
+                .child(format!("対象: {}", this.scope_label())),
+        );
+
+    row = row.child(div().flex_1()).child(match &this.freeze_state {
+        FreezeState::Idle => div()
+            .text_xs()
+            .text_color(rgb(FG_DIM))
+            .child("凍結: 履歴を焼き込んでクリア（凍結を戻すで復元可）")
+            .into_any_element(),
+        FreezeState::Running(progress) => {
+            let (done, total) = {
+                let p = progress.lock().unwrap();
+                (p.done, p.total)
+            };
+            let pct = if total > 0 { done.saturating_mul(100) / total } else { 0 };
+            div()
+                .text_xs()
+                .text_color(rgb(ACCENT))
+                .child(format!("凍結中… {done}/{total} ({pct}%)"))
+                .into_any_element()
+        }
+        FreezeState::Done(msg) => div()
+            .text_xs()
+            .text_color(rgb(FG))
+            .child(msg.clone())
+            .into_any_element(),
+        FreezeState::Err(msg) => div()
+            .text_xs()
+            .text_color(rgb(0xff6b6b))
+            .child(msg.clone())
+            .into_any_element(),
+    });
+    row.into_any_element()
 }
 
 /// 編集ツールの選択ボタン群
@@ -1890,7 +2172,7 @@ fn display_control(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> i
         .child(div().text_xs().text_color(rgb(FG_DIM)).child(basis_text))
 }
 
-/// 編集ツールバー: 適用範囲・表示・ツール・undo/redo（+ パラメータ行）
+/// 編集ツールバー: 表示・ツール・undo/redo（+ 編集行・パラメータ行・書き出し行）
 fn toolbar(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     let mut bar = div()
         .flex()
@@ -1907,7 +2189,6 @@ fn toolbar(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Into
             .gap_2()
             .px_3()
             .h(px(TOOLBAR_R1_H))
-            .child(scope_control(this, cx))
             .child(display_control(this, cx))
             .child(tool_group(this, cx))
             .child(single_toggle_button(this, cx))
@@ -1922,6 +2203,7 @@ fn toolbar(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Into
             })),
     );
 
+    bar = bar.child(edit_row(this, cx));
     if this.tool.has_params() {
         bar = bar.child(param_row(this, cx));
     }

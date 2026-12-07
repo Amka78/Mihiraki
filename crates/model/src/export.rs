@@ -184,6 +184,71 @@ fn book_from_snapshot(snapshot: &BookSnapshot) -> Result<Book, ExportError> {
     Ok(book)
 }
 
+/// 凍結（履歴焼き込み）の計算結果 1 ページ分。
+pub struct FreezeResult {
+    /// スナップショット内の位置（= `Book::pages()` の index）
+    pub index: usize,
+    /// 焼き込み結果の画像。ページの source にそのまま使う。
+    pub source: DynamicImage,
+    /// 元形式で再エンコードしたバイト列。source_bytes に使う。
+    pub bytes: Vec<u8>,
+}
+
+/// 対象ページの履歴を焼き込む計算。バックグラウンドスレッドで呼ぶ。
+///
+/// ページごとに「元バイト列をデコード → 適用中の履歴を適用 → 元形式で再エンコード」し、
+/// 結果を返す。適用中の履歴が無いページはスキップ（結果に含めない）。
+/// `progress(done, total)` の total は対象ページ数。
+pub fn compute_freeze(
+    snapshot: &BookSnapshot,
+    targets: &[usize],
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<FreezeResult>, ExportError> {
+    let mut done = 0usize;
+    let mut results = Vec::new();
+    for (i, snap) in snapshot.pages.iter().enumerate() {
+        if !targets.contains(&i) {
+            continue;
+        }
+        done += 1;
+        progress(done, targets.len());
+        if snap.history.applied().is_empty() {
+            continue;
+        }
+        let mut img = image::load_from_memory(&snap.bytes).map_err(|e| {
+            ExportError::Io(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("ページ画像の復元に失敗: {e}"),
+            ))
+        })?;
+        for op in snap.history.applied() {
+            op.apply(&mut img);
+        }
+        let options = ExportOptions {
+            format: ExportFormat::Cbz,
+            image_format: freeze_image_format(&snap.bytes),
+            ..ExportOptions::default()
+        };
+        let bytes = encode_image(&img, &options);
+        results.push(FreezeResult {
+            index: i,
+            source: img,
+            bytes,
+        });
+    }
+    Ok(results)
+}
+
+/// 凍結結果の再エンコード形式。元バイト列と同じ形式を使い、
+/// 判定できない場合（と PNG 以外の可逆でない形式）は PNG にフォールバックする。
+fn freeze_image_format(bytes: &[u8]) -> ExportImageFormat {
+    match image::guess_format(bytes) {
+        Ok(image::ImageFormat::Jpeg) => ExportImageFormat::Jpeg,
+        Ok(image::ImageFormat::WebP) => ExportImageFormat::Webp,
+        _ => ExportImageFormat::Png,
+    }
+}
+
 /// 全ページを履歴適用済みの画像として out_path へ書き出す。
 /// 既存ファイルは上書きする。成功時は Ok(())、失敗時は出力先に何も残さない。
 pub fn export_book(
@@ -774,6 +839,62 @@ mod tests {
                 "{format:?} で進捗が単調増加でない: {steps:?}"
             );
         }
+    }
+
+    #[test]
+    fn compute_freeze_bakes_history_and_skips_empty() {
+        let mut book = Book::new("t");
+        // 1 枚目: 履歴あり（回転 90°）・JPEG バイト列付き
+        let mut jpeg = Vec::new();
+        page_img(20, 30, [10, 20, 30])
+            .write_to(&mut io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let a = book.add_page_with_bytes(page_img(20, 30, [10, 20, 30]), jpeg);
+        book.apply_op(a, EditOp::Rotate { quarter_turns: 1 });
+        // 2 枚目: 履歴なし
+        book.add_page(page_img(5, 5, [1, 2, 3]));
+        // 3 枚目: 履歴あり・PNG
+        let third = book.add_page(page_img(8, 4, [0, 0, 0]));
+        book.apply_op(third, EditOp::Deskew { degrees: 0.0 });
+
+        let snapshot = book.export_snapshot();
+        let mut steps = Vec::new();
+        let results = compute_freeze(&snapshot, &[0, 1, 2], &mut |done, total| {
+            steps.push((done, total));
+        })
+        .unwrap();
+
+        // 回転 90° で寸法が入れ替わる（2 枚目は履歴なしなので含まれない）
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].index, 0);
+        assert_eq!(
+            (results[0].source.width(), results[0].source.height()),
+            (30, 20)
+        );
+        assert_eq!(results[1].index, 2);
+        // total は対象ページ数（3）、最終ステップで done == total
+        assert_eq!(steps.last(), Some(&(3, 3)));
+        assert!(steps.windows(2).all(|w| w[0].0 <= w[1].0));
+
+        // 再エンコードは元形式（JPEG → JPEG）になる
+        assert_eq!(
+            image::guess_format(&results[0].bytes).unwrap(),
+            image::ImageFormat::Jpeg
+        );
+    }
+
+    #[test]
+    fn compute_freeze_respects_targets() {
+        let mut book = Book::new("t");
+        let a = book.add_page(page_img(4, 4, [1, 1, 1]));
+        book.apply_op(a, EditOp::Rotate { quarter_turns: 2 });
+        let b = book.add_page(page_img(4, 4, [2, 2, 2]));
+        book.apply_op(b, EditOp::Rotate { quarter_turns: 1 });
+        let snapshot = book.export_snapshot();
+        // 0 番目だけを対象にする
+        let results = compute_freeze(&snapshot, &[0], &mut |_, _| {}).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].index, 0);
     }
 
     #[test]

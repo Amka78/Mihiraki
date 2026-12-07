@@ -15,7 +15,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
-use crate::book::Book;
+use crate::book::{Book, FreezeLayer, Page};
 use crate::history::EditHistory;
 use crate::load::LoadError;
 
@@ -92,6 +92,17 @@ struct PageData {
     single_display: bool,
     #[serde(default)]
     history: EditHistory,
+    /// 凍結（履歴焼き込み）で退避した元状態。復元すると「凍結を戻す」が効く。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    originals: Vec<FreezeLayerData>,
+}
+
+/// 1 つの凍結レイヤー。source 画像は ZIP エントリ、履歴は JSON に持つ。
+#[derive(Serialize, Deserialize)]
+struct FreezeLayerData {
+    image: String,
+    #[serde(default)]
+    history: EditHistory,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -139,27 +150,26 @@ fn write_project(
     let mut page_data = Vec::with_capacity(book.page_count());
     for (i, page) in book.pages().iter().enumerate() {
         let name = format!("images/page{:0width$}", i + 1, width = pad);
-        let bytes = match page.source_bytes() {
-            Some(bytes) => bytes.to_vec(),
-            // 読み込み後の生成ページ（バイト列なし）は PNG で保存（無劣化）
-            None => {
-                let mut buf = Vec::new();
-                page.source().write_to(
-                    &mut io::Cursor::new(&mut buf),
-                    image::ImageFormat::Png,
-                ).map_err(|e| ProjectError::Parse(format!("画像エンコード失敗: {e}")))?;
-                buf
-            }
-        };
-        let ext = image::guess_format(&bytes)
-            .map(|f| f.extensions_str()[0])
-            .unwrap_or("png");
+        let (bytes, ext) = page_bytes(page)?;
         let image_name = format!("{name}.{ext}");
         entries.push((image_name.clone(), bytes));
+        // 凍結レイヤー（元状態の退避）も画像エントリとして保存する
+        let mut originals = Vec::with_capacity(page.freeze_layers().len());
+        for (li, layer) in page.freeze_layers().iter().enumerate() {
+            let layer_name = format!("{name}.orig{}.", li + 1);
+            let (bytes, ext) = layer_bytes(layer)?;
+            let entry_name = format!("{layer_name}{ext}");
+            entries.push((entry_name.clone(), bytes));
+            originals.push(FreezeLayerData {
+                image: entry_name,
+                history: layer.history().clone(),
+            });
+        }
         page_data.push(PageData {
             image: image_name,
             single_display: page.is_single_display(),
             history: page.history().clone(),
+            originals,
         });
     }
 
@@ -181,6 +191,44 @@ fn write_project(
     }
     zw.finish()?;
     Ok(())
+}
+
+/// ページ画像のバイト列（無ければ PNG フォールバック）。(バイト列, 拡張子) を返す。
+fn page_bytes(page: &Page) -> Result<(Vec<u8>, &'static str), ProjectError> {
+    let bytes = match page.source_bytes() {
+        Some(bytes) => bytes.to_vec(),
+        // 読み込み後の生成ページ（バイト列なし）は PNG で保存（無劣化）
+        None => {
+            let mut buf = Vec::new();
+            page.source()
+                .write_to(&mut io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .map_err(|e| ProjectError::Parse(format!("画像エンコード失敗: {e}")))?;
+            buf
+        }
+    };
+    let ext = image::guess_format(&bytes)
+        .map(|f| f.extensions_str()[0])
+        .unwrap_or("png");
+    Ok((bytes, ext))
+}
+
+/// 凍結レイヤー画像のバイト列（元バイト列が無ければ PNG フォールバック）。
+fn layer_bytes(layer: &FreezeLayer) -> Result<(Vec<u8>, &'static str), ProjectError> {
+    let bytes = match layer.bytes() {
+        Some(bytes) => bytes.to_vec(),
+        None => {
+            let mut buf = Vec::new();
+            layer
+                .source
+                .write_to(&mut io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                .map_err(|e| ProjectError::Parse(format!("画像エンコード失敗: {e}")))?;
+            buf
+        }
+    };
+    let ext = image::guess_format(&bytes)
+        .map(|f| f.extensions_str()[0])
+        .unwrap_or("png");
+    Ok((bytes, ext))
 }
 
 /// プロジェクトを読み込み、本と表示状態を復元する。
@@ -205,6 +253,15 @@ pub fn load_project(path: &Path) -> Result<(Book, Option<ViewState>), ProjectErr
             book.page_mut(id).unwrap().set_single_display(true);
         }
         book.page_mut(id).unwrap().set_history(page.history.clone());
+        // 凍結レイヤー（元状態の退避）を復元する
+        for layer in &page.originals {
+            let bytes = read_entry(&mut archive, &layer.image)?;
+            let img = image::load_from_memory(&bytes)
+                .map_err(|e| ProjectError::Parse(format!("{}: {e}", layer.image)))?;
+            book.page_mut(id)
+                .unwrap()
+                .add_freeze_layer(img, Some(bytes), layer.history.clone());
+        }
     }
     Ok((book, data.view))
 }
@@ -306,6 +363,40 @@ mod tests {
         save_project(&book, None, &path).unwrap();
         assert!(!path.with_extension("miho.tmp").exists());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn save_load_roundtrip_preserves_freeze_layers() {
+        let mut book = Book::new("凍結テスト");
+        let a = book.add_page(page_img(6, 8, [5, 5, 5]));
+        book.apply_op(a, EditOp::Rotate { quarter_turns: 1 });
+        let first = book.page(a).unwrap().render();
+        assert!(book.page_mut(a).unwrap().freeze_with(first, None));
+        // 凍結後にさらに編集 → 2 つ目のレイヤー
+        book.apply_op(a, EditOp::Rotate { quarter_turns: 1 });
+        let second = book.page(a).unwrap().render();
+        assert!(book.page_mut(a).unwrap().freeze_with(second, None));
+        assert_eq!(book.page(a).unwrap().freeze_layers().len(), 2);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.miho");
+        save_project(&book, None, &path).unwrap();
+
+        let (mut loaded, _) = load_project(&path).unwrap();
+        // レイヤーが復元され、unfreeze で最後のレイヤーから順に戻る
+        assert_eq!(loaded.pages()[0].freeze_layers().len(), 2);
+        assert!(loaded.page_mut(a).unwrap().unfreeze());
+        assert_eq!(loaded.pages()[0].history().applied().len(), 1);
+        assert!(loaded.page_mut(a).unwrap().unfreeze());
+        let page = loaded.pages()[0].id();
+        // 元状態（source 6x8・履歴 1 件）が完全に戻る。履歴を適用すると 8x6
+        assert_eq!((loaded.page(page).unwrap().source().width(), loaded.page(page).unwrap().source().height()), (6, 8));
+        assert_eq!(loaded.pages()[0].history().applied().len(), 1);
+        assert_eq!(
+            (loaded.render_page(page).unwrap().width(), loaded.render_page(page).unwrap().height()),
+            (8, 6)
+        );
+        assert!(!loaded.pages()[0].can_unfreeze());
     }
 
     #[test]
