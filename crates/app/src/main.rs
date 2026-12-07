@@ -6,8 +6,10 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{mpsc, Arc, Mutex},
+    time::Duration,
 };
+use std::sync::mpsc::TryRecvError;
 
 use gpui::{
     actions, div, img, App, Application, Bounds, ClickEvent, Context, FocusHandle, Focusable,
@@ -16,7 +18,9 @@ use gpui::{
     WindowOptions, prelude::*, px, rgb, rgba, size,
 };
 use model::book::{Book, PageId};
-use model::export::{ExportFormat, ExportImageFormat, ExportOptions, export_book};
+use model::export::{
+    ExportError, ExportFormat, ExportImageFormat, ExportOptions, export_book_snapshot,
+};
 use model::load::{load_book_from, load_book_from_args};
 use model::ops::EditOp;
 use model::project::{ViewState, is_project_file, load_project, save_project};
@@ -219,10 +223,18 @@ struct SpreadWindow {
 enum ExportOutcome {
     /// 未実行。既定の出力先を薄色で表示する。
     Idle,
+    /// バックグラウンドで書き出し中。進捗は共有カウンタから読む。
+    Running(Arc<Mutex<ExportProgress>>),
     /// 成功。書き出した先の絶対パスを表示。
     Ok(String),
     /// 失敗。理由を表示。
     Err(String),
+}
+
+/// 書き出し進捗（作業スレッドが更新し、UI は render 時に読む）。
+struct ExportProgress {
+    done: usize,
+    total: usize,
 }
 
 impl SpreadWindow {
@@ -859,8 +871,12 @@ impl SpreadWindow {
     }
 
     /// 「書き出し」ボタン。全ページを履歴適用済みの画像として書き出す。
-    /// 書き出し中は UI がブロックされる（ページ数が多いと数秒かかる）。
-    fn do_export(&mut self) {
+    /// 本のスナップショット（元バイト列 + 編集履歴）を取ってバックグラウンドスレッドで
+    /// 処理するため、書き出し中も UI は操作できる（進捗は行右端に表示）。
+    fn do_export(&mut self, cx: &mut Context<SpreadWindow>) {
+        if matches!(self.export_outcome, ExportOutcome::Running(_)) {
+            return;
+        }
         let Some(path) = self.export_path() else {
             self.export_outcome = ExportOutcome::Err("画像を読み込んでください".to_string());
             return;
@@ -874,10 +890,38 @@ impl SpreadWindow {
             image_format: self.export_image_format,
             ..ExportOptions::default()
         };
-        self.export_outcome = match export_book(&mut self.book, &options, &path) {
-            Ok(()) => ExportOutcome::Ok(path.display().to_string()),
-            Err(e) => ExportOutcome::Err(format!("書き出しに失敗: {e}")),
-        };
+        // 軽量スナップショット（デコード済み画像はコピーしない）を取り、以後は本に触らない
+        let snapshot = self.book.export_snapshot();
+        let progress = Arc::new(Mutex::new(ExportProgress {
+            done: 0,
+            total: snapshot.page_count(),
+        }));
+        self.export_outcome = ExportOutcome::Running(progress.clone());
+        cx.notify();
+
+        // 書き出し自体はバックグラウンドスレッドで実行し、進捗は共有カウンタへ書き込む
+        let (done_tx, done_rx) = mpsc::channel::<Result<(), ExportError>>();
+        let progress2 = progress.clone();
+        let path2 = path.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = export_book_snapshot(
+                    &snapshot,
+                    &options,
+                    &path2,
+                    &mut |done, total| {
+                        *progress2.lock().unwrap() = ExportProgress { done, total };
+                    },
+                );
+                let _ = done_tx.send(result);
+            })
+            .detach();
+        // UI 側: 完了まで進捗の再描画を促す（Window が閉じられたら中断）
+        let this = cx.entity().downgrade();
+        App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
+            poll_export_progress(this, cx, path, progress, done_rx).await
+        })
+        .detach();
     }
 
     // ---- 開く / 保存 ----
@@ -1123,6 +1167,54 @@ impl SpreadWindow {
         }
         self.redo_visible();
         cx.notify();
+    }
+}
+
+/// 書き出し完了まで進捗の再描画を促す（do_export の続き。フォアグラウンドで動く）。
+/// 進捗が変わったときだけ `notify` し、50ms ごとに完了を確認する。
+async fn poll_export_progress(
+    this: gpui::WeakEntity<SpreadWindow>,
+    cx: &mut gpui::AsyncApp,
+    path: PathBuf,
+    progress: Arc<Mutex<ExportProgress>>,
+    done_rx: mpsc::Receiver<Result<(), ExportError>>,
+) {
+    let mut last_seen = (0usize, 0usize);
+    loop {
+        match done_rx.try_recv() {
+            Ok(result) => {
+                let _ = this.update(&mut *cx, |this, cx| {
+                    this.export_outcome = match result {
+                        Ok(()) => ExportOutcome::Ok(path.display().to_string()),
+                        Err(e) => ExportOutcome::Err(format!("書き出しに失敗: {e}")),
+                    };
+                    cx.notify();
+                });
+                break;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => break,
+        }
+        let current = {
+            let p = progress.lock().unwrap();
+            (p.done, p.total)
+        };
+        if current != last_seen {
+            last_seen = current;
+            if this
+                .update(&mut *cx, |this, cx| {
+                    if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
     }
 }
 
@@ -1958,6 +2050,9 @@ fn export_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
             this.export_format == ExportFormat::Cbz,
             cx,
             |this, _ev, _w, cx| {
+                if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                    return;
+                }
                 this.export_format = ExportFormat::Cbz;
                 this.export_outcome = ExportOutcome::Idle;
                 cx.notify();
@@ -1969,6 +2064,9 @@ fn export_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
             this.export_format == ExportFormat::Epub,
             cx,
             |this, _ev, _w, cx| {
+                if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                    return;
+                }
                 this.export_format = ExportFormat::Epub;
                 this.export_outcome = ExportOutcome::Idle;
                 cx.notify();
@@ -1977,22 +2075,31 @@ fn export_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         .child(div().w(px(10.0)))
         .child(div().text_xs().text_color(rgb(FG_DIM)).child("画像"))
         .child(tool_button("img-jpeg", "JPEG", this.export_image_format == ExportImageFormat::Jpeg, cx, |this, _ev, _w, cx| {
+            if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                return;
+            }
             this.export_image_format = ExportImageFormat::Jpeg;
             this.export_outcome = ExportOutcome::Idle;
             cx.notify();
         }))
         .child(tool_button("img-png", "PNG", this.export_image_format == ExportImageFormat::Png, cx, |this, _ev, _w, cx| {
+            if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                return;
+            }
             this.export_image_format = ExportImageFormat::Png;
             this.export_outcome = ExportOutcome::Idle;
             cx.notify();
         }))
         .child(tool_button("img-webp", "WEBP", this.export_image_format == ExportImageFormat::Webp, cx, |this, _ev, _w, cx| {
+            if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                return;
+            }
             this.export_image_format = ExportImageFormat::Webp;
             this.export_outcome = ExportOutcome::Idle;
             cx.notify();
         }))
         .child(tool_button("do-export", "書き出し", true, cx, |this, _ev, _w, cx| {
-            this.do_export();
+            this.do_export(cx);
             cx.notify();
         }));
 
@@ -2014,6 +2121,18 @@ fn export_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                     .child("画像を読み込むと出力先を表示")
                     .into_any_element()
             }),
+        ExportOutcome::Running(progress) => {
+            let (done, total) = {
+                let p = progress.lock().unwrap();
+                (p.done, p.total)
+            };
+            let pct = if total > 0 { done.saturating_mul(100) / total } else { 0 };
+            div()
+                .text_xs()
+                .text_color(rgb(ACCENT))
+                .child(format!("書き出し中… {done}/{total} ({pct}%)"))
+                .into_any_element()
+        }
         ExportOutcome::Ok(path) => div()
             .text_xs()
             .text_color(rgb(FG))

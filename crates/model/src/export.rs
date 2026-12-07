@@ -3,6 +3,10 @@
 //! 各ページの履歴適用済み画像をレンダリングし、ZIP コンテナに収める。
 //! 書き出しは一時ファイルへの書き出し → rename の順で行い、
 //! 途中で失敗した場合は出力先に中途半端なファイルを残さない。
+//!
+//! UI をブロックしないためのバックグラウンド書き出しは、
+//! [`Book::export_snapshot`]（元バイト列 + 編集履歴の軽量スナップショット）を取ってから
+//! [`export_book_snapshot`] を別スレッドで呼ぶ。
 
 use std::{
     fs::File,
@@ -18,6 +22,7 @@ use zip::{
 };
 
 use crate::book::Book;
+use crate::history::EditHistory;
 
 /// 書き出しコンテナの種類
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +115,75 @@ impl std::error::Error for ExportError {
     }
 }
 
+/// 書き出し用のページスナップショット。
+///
+/// 元バイト列（デコード前）+ 編集履歴だけを保持する軽量な複製で、
+/// UI スレッドで安価に作れる（デコードした画像データはコピーしない）。
+#[derive(Clone)]
+pub struct PageSnapshot {
+    bytes: Vec<u8>,
+    history: EditHistory,
+}
+
+/// 書き出し用の本スナップショット（タイトル + ページ列）。
+#[derive(Clone)]
+pub struct BookSnapshot {
+    title: String,
+    pages: Vec<PageSnapshot>,
+}
+
+impl BookSnapshot {
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+}
+
+impl Book {
+    /// 書き出し用のスナップショットを取る（バックグラウンドスレッドへの受け渡し用）。
+    ///
+    /// 読み込み元バイト列を保持するページはそれをそのまま使い（無劣化）、
+    /// 保持しないページ（プログラム生成）は PNG へエンコードして埋める
+    /// （`.miho` 保存と同じフォールバック。PNG は無劣化）。
+    pub fn export_snapshot(&self) -> BookSnapshot {
+        BookSnapshot {
+            title: self.title().to_string(),
+            pages: self
+                .pages()
+                .iter()
+                .map(|page| PageSnapshot {
+                    bytes: match page.source_bytes() {
+                        Some(bytes) => bytes.to_vec(),
+                        None => {
+                            let mut buf = Vec::new();
+                            page.source()
+                                .write_to(&mut io::Cursor::new(&mut buf), image::ImageFormat::Png)
+                                .expect("in-memory png encode cannot fail");
+                            buf
+                        }
+                    },
+                    history: page.history().clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// スナップショットから Book を再構成する（タイトル・履歴・head 位置を保持）。
+fn book_from_snapshot(snapshot: &BookSnapshot) -> Result<Book, ExportError> {
+    let mut book = Book::new(snapshot.title.clone());
+    for snap in &snapshot.pages {
+        let img = image::load_from_memory(&snap.bytes).map_err(|e| {
+            ExportError::Io(io::Error::new(
+                ErrorKind::InvalidData,
+                format!("ページ画像の復元に失敗: {e}"),
+            ))
+        })?;
+        let id = book.add_page_with_bytes(img, snap.bytes.clone());
+        book.page_mut(id).unwrap().set_history(snap.history.clone());
+    }
+    Ok(book)
+}
+
 /// 全ページを履歴適用済みの画像として out_path へ書き出す。
 /// 既存ファイルは上書きする。成功時は Ok(())、失敗時は出力先に何も残さない。
 pub fn export_book(
@@ -117,6 +191,31 @@ pub fn export_book(
     options: &ExportOptions,
     out_path: &Path,
 ) -> Result<(), ExportError> {
+    export_book_progress(book, options, out_path, &mut |_, _| {})
+}
+
+/// 進捗コールバック付きの書き出し。`progress(done, total)` はページ単位で
+/// 進捗が変わるたびに呼ばれる（total は形式ごとの作業ステップ数）。
+pub fn export_book_progress(
+    book: &mut Book,
+    options: &ExportOptions,
+    out_path: &Path,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(), ExportError> {
+    export_book_snapshot(&book.export_snapshot(), options, out_path, progress)
+}
+
+/// スナップショットを書き出す（バックグラウンドスレッド用の本体）。
+///
+/// スナップショットから Book を再構成して書き進めるため、元の本とは独立に動く
+/// （書き出し中も UI 側で元の本を編集・保存しても影響しない）。
+pub fn export_book_snapshot(
+    snapshot: &BookSnapshot,
+    options: &ExportOptions,
+    out_path: &Path,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<(), ExportError> {
+    let mut book = book_from_snapshot(snapshot)?;
     let mut tmp_name = out_path.as_os_str().to_os_string();
     tmp_name.push(".tmp");
     let tmp_path = Path::new(&tmp_name).to_path_buf();
@@ -124,8 +223,8 @@ pub fn export_book(
     let result = (|| -> Result<(), ExportError> {
         let file = File::create(&tmp_path)?;
         match options.format {
-            ExportFormat::Cbz => write_cbz(book, options, file),
-            ExportFormat::Epub => write_epub(book, options, file),
+            ExportFormat::Cbz => write_cbz(&mut book, options, file, progress),
+            ExportFormat::Epub => write_epub(&mut book, options, file, progress),
         }
     })();
 
@@ -147,12 +246,14 @@ fn write_cbz(
     book: &mut Book,
     options: &ExportOptions,
     file: File,
+    progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(), ExportError> {
     let ids: Vec<_> = book.pages().iter().map(|p| p.id()).collect();
     let mut zw = ZipWriter::new(file);
     let entry_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let pad = page_name_pad(ids.len());
     for (i, id) in ids.iter().enumerate() {
+        progress(i + 1, ids.len());
         let img = book.render_page(*id).ok_or_else(|| {
             io::Error::new(ErrorKind::NotFound, format!("ページ {i} の描画に失敗"))
         })?;
@@ -186,16 +287,20 @@ fn write_epub(
     book: &mut Book,
     options: &ExportOptions,
     file: File,
+    progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(), ExportError> {
     let count = book.page_count();
     let pad = page_name_pad(count);
     let image_ext = options.image_format.ext();
     let media_type = options.image_format.media_type();
     let ids: Vec<_> = book.pages().iter().map(|p| p.id()).collect();
+    // 作業ステップ数 = 寸法収集（初回描画）+ ページ本体の書き込み
+    let total_steps = count * 2;
 
     // ページごとの原寸（viewport と manifest に必要）。render キャッシュが効くため 2 巡目は軽い。
     let mut dims = Vec::with_capacity(count);
-    for id in ids.iter() {
+    for (i, id) in ids.iter().enumerate() {
+        progress(i + 1, total_steps);
         let (w, h) = book
             .render_page(*id)
             .map(|img| (img.width(), img.height()))
@@ -228,6 +333,7 @@ fn write_epub(
 
     for (i, id) in ids.iter().enumerate() {
         let n = i + 1;
+        progress(count + i + 1, total_steps);
         let (w, h) = dims[i];
         let page_name = format!("page{:0width$}", n, width = pad);
         zw.start_file(format!("OEBPS/pages/{page_name}.xhtml"), deflated)?;
@@ -450,6 +556,8 @@ mod tests {
     use image::{Rgb, RgbImage};
     use zip::ZipArchive;
 
+    use crate::ops::EditOp;
+
     fn page_img(w: u32, h: u32, color: [u8; 3]) -> DynamicImage {
         DynamicImage::ImageRgb8(RgbImage::from_pixel(w, h, Rgb(color)))
     }
@@ -613,6 +721,59 @@ mod tests {
         let out = Path::new("/nonexistent-dir-xyz/sub/book.cbz");
         assert!(export_book(&mut book, &options, out).is_err());
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn export_applies_history_after_snapshot_rebuild() {
+        // スナップショット経由（export_book = スナップショットを取って再構成）でも
+        // 履歴適用済みの画像が書き出されること。
+        let mut book = Book::new("t");
+        let a = book.add_page(page_img(20, 30, [1, 2, 3]));
+        book.apply_op(a, EditOp::Rotate { quarter_turns: 1 });
+        let options = ExportOptions {
+            format: ExportFormat::Cbz,
+            ..ExportOptions::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("book.cbz");
+        export_book(&mut book, &options, &out).unwrap();
+        let mut archive = ZipArchive::new(std::fs::File::open(&out).unwrap()).unwrap();
+        let mut bytes = Vec::new();
+        archive.by_name("page0001.jpg").unwrap().read_to_end(&mut bytes).unwrap();
+        let img = image::load_from_memory(&bytes).unwrap();
+        // 90° 回転で寸法が入れ替わる
+        assert_eq!((img.width(), img.height()), (30, 20));
+    }
+
+    #[test]
+    fn export_progress_is_monotonic_and_reaches_total() {
+        let mut book = Book::new("t");
+        for c in 0..3 {
+            book.add_page(page_img(10, 10, [c, c, c]));
+        }
+        for format in [ExportFormat::Cbz, ExportFormat::Epub] {
+            let options = ExportOptions {
+                format,
+                ..ExportOptions::default()
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("book.out");
+            let mut steps = Vec::new();
+            export_book_progress(&mut book, &options, &out, &mut |done, total| {
+                steps.push((done, total));
+            })
+            .unwrap();
+            // 最終ステップで total == done になり、進捗は単調増加する
+            let expected_total = match format {
+                ExportFormat::Cbz => 3,
+                ExportFormat::Epub => 6, // 寸法収集 + 書き込みの 2 巡
+            };
+            assert_eq!(steps.last(), Some(&(expected_total, expected_total)), "{format:?}: {steps:?}");
+            assert!(
+                steps.windows(2).all(|w| w[0].0 <= w[1].0),
+                "{format:?} で進捗が単調増加でない: {steps:?}"
+            );
+        }
     }
 
     #[test]
