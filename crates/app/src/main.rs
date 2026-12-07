@@ -179,6 +179,15 @@ struct ColorPoly {
     points: Vec<(f32, f32)>,
 }
 
+/// 地色統一の作業モード（明示的に切り替える。基点色の誤サンプルを防ぐ）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColorToolMode {
+    /// ページをクリックすると基点色をサンプルする
+    BaseColor,
+    /// ページ上をドラッグすると適用範囲を指定する
+    Range,
+}
+
 /// パラメータの増減指示
 #[derive(Clone, Copy)]
 enum ParamNudge {
@@ -245,6 +254,8 @@ struct SpreadWindow {
     base_color: Option<[u8; 3]>,
     /// 地色統一: 確定済みの適用範囲（正規化座標）
     color_poly: Option<ColorPoly>,
+    /// 地色統一: 現在の作業モード（基点色サンプル / 範囲指定）
+    color_mode: ColorToolMode,
     /// クリックで選択中のページ index（単独表示・基準ページの切替対象）
     selected: Option<usize>,
     /// 画像の表示方法
@@ -336,6 +347,7 @@ impl SpreadWindow {
             freehand: None,
             base_color: None,
             color_poly: None,
+            color_mode: ColorToolMode::BaseColor,
             selected: None,
             fit_mode: ImageFitMode::FitWindow,
             fit_basis: None,
@@ -982,20 +994,27 @@ impl SpreadWindow {
                     self.apply_spot(index, x, y, cx);
                 }
             }
-            // 地色統一: クリック（基点色サンプル）とドラッグ（範囲指定）を mouse_up で判別する
-            Tool::ColorMatch => {
-                if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
-                    // 新しい範囲を描き直すため、確定済みの囲いを一旦消す
-                    self.color_poly = None;
-                    self.freehand = Some(FreehandState {
-                        page_index: index,
-                        points: vec![ev.position],
-                        current: ev.position,
-                    });
-                    self.drag = None;
+            // 地色統一: モードで操作を分ける。基点色モードはクリックでサンプル、
+            // 範囲モードはドラッグでフリーハンド範囲を指定（誤って色がずれるのを防ぐ）
+            Tool::ColorMatch => match self.color_mode {
+                ColorToolMode::BaseColor => {
+                    self.sample_base_color(ev.position, window);
                     cx.notify();
                 }
-            }
+                ColorToolMode::Range => {
+                    if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                        // 新しい範囲を描き直すため、確定済みの囲いを一旦消す
+                        self.color_poly = None;
+                        self.freehand = Some(FreehandState {
+                            page_index: index,
+                            points: vec![ev.position],
+                            current: ev.position,
+                        });
+                        self.drag = None;
+                        cx.notify();
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -1020,7 +1039,7 @@ impl SpreadWindow {
     }
 
     fn canvas_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // 地色統一: ドラッグなら範囲を確定、ほとんど動いていなければクリック（基点色サンプル）
+        // 地色統一（範囲モード）: ドラッグを範囲として確定する。小さすぎるドラッグは無効と知らせる
         if self.tool == Tool::ColorMatch {
             if let Some(fh) = self.freehand.take() {
                 let first = fh.points.first().copied().unwrap_or(fh.current);
@@ -1029,7 +1048,10 @@ impl SpreadWindow {
                 if dx >= PULL_MIN_DRAG || dy >= PULL_MIN_DRAG {
                     self.finalize_color_poly(&fh, window);
                 } else {
-                    self.sample_base_color(first, window);
+                    self.color_poly = None;
+                    self.status = Some(
+                        "ドラッグが小さすぎて範囲になりません（クリックは基点色モードで使います）。もう一度ドラッグしてください".to_string(),
+                    );
                 }
             }
             cx.notify();
@@ -1272,6 +1294,7 @@ impl SpreadWindow {
         self.freehand = None;
         self.base_color = None;
         self.color_poly = None;
+        self.color_mode = ColorToolMode::BaseColor;
         self.scope = ApplyScope::Visible;
         self.tool = Tool::Rotate;
         self.params = ParamState::default();
@@ -2312,7 +2335,19 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("px"));
         }
         Tool::ColorMatch => {
+            // モードを明示的に切り替える（基点色の誤サンプル防止）
             row = row
+                .child(tool_button("cm-mode-color", "基点色を設定", this.color_mode == ColorToolMode::BaseColor, cx, |this, _ev, _w, cx| {
+                    this.color_mode = ColorToolMode::BaseColor;
+                    this.freehand = None;
+                    cx.notify();
+                }))
+                .child(tool_button("cm-mode-range", "範囲を指定", this.color_mode == ColorToolMode::Range, cx, |this, _ev, _w, cx| {
+                    this.color_mode = ColorToolMode::Range;
+                    this.freehand = None;
+                    cx.notify();
+                }))
+                .child(div().w(px(12.0)))
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("基点色"))
                 .child(match this.base_color {
                     Some([r, g, b]) => div()
@@ -2338,7 +2373,10 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     None => div()
                         .text_xs()
                         .text_color(rgb(FG_DIM))
-                        .child("未選択（ページをクリック）")
+                        .child(match this.color_mode {
+                            ColorToolMode::BaseColor => "未選択（ページをクリックで色を選択）".to_string(),
+                            ColorToolMode::Range => "未選択（先に「基点色を設定」で色を選ぶ）".to_string(),
+                        })
                         .into_any_element(),
                 })
                 .child(div().w(px(12.0)))
@@ -2356,7 +2394,10 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     div()
                         .text_xs()
                         .text_color(rgb(FG_DIM))
-                        .child("ページ上をドラッグで範囲指定"),
+                        .child(match this.color_mode {
+                            ColorToolMode::BaseColor => "（クリックは色の選択のみ。範囲は「範囲を指定」へ）".to_string(),
+                            ColorToolMode::Range => "ページ上をドラッグで範囲指定".to_string(),
+                        }),
                 );
         }
         Tool::Rotate => {}
