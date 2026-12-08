@@ -14,8 +14,8 @@ use std::sync::mpsc::TryRecvError;
 use gpui::{
     actions, div, img, App, Application, Bounds, ClickEvent, Context, FocusHandle, Focusable,
     KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    PathPromptOptions, Point, Pixels, Render, RenderImage, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, prelude::*, px, rgb, rgba, size,
+    PathPromptOptions, Point, Pixels, Render, RenderImage, ScrollWheelEvent, SharedString,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, prelude::*, px, rgb, rgba, size,
 };
 use model::book::{Book, PageId};
 use model::export::{
@@ -270,6 +270,9 @@ struct SpreadWindow {
     /// スポット除去: 最後に適用した円（ページ index, 正規化中心 fx, fy, 正規化半径）。
     /// 適用範囲がどこだったかを示すため、次の適用まで保持する
     spot_applied: Option<(usize, f32, f32, f32)>,
+    /// キャンバスのスクロールオフセット（px。実寸表示などでコンテンツが画面より大きい場合に使う）
+    scroll_x: f32,
+    scroll_y: f32,
     /// 地色統一: フリーハンド範囲の描画中
     freehand: Option<FreehandState>,
     /// 地色統一: 基点色（ページをクリックしてサンプル）
@@ -375,6 +378,8 @@ impl SpreadWindow {
             freehand: None,
             spot_hover: None,
             spot_applied: None,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
             base_color: None,
             color_poly: None,
             color_mode: ColorToolMode::BaseColor,
@@ -574,10 +579,14 @@ impl SpreadWindow {
             return;
         }
         self.offset = (self.offset + self.step()).min(count - 1);
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
     }
 
     fn prev(&mut self) {
         self.offset = self.offset.saturating_sub(self.step());
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
     }
 
     fn toggle_mode(&mut self) {
@@ -594,6 +603,8 @@ impl SpreadWindow {
         }
         // 表示中のページを維持するよう、新しいスロット列の該当スロットへ移動する
         self.offset = self.slot_index_of(anchor);
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
     }
 
     /// 現在の適用範囲のページ index 一覧
@@ -1090,13 +1101,20 @@ impl SpreadWindow {
 
         let x0 = ((f32::from(cb.size.width) - group_w) / 2.0).max(0.0);
         let y0 = ((f32::from(cb.size.height) - group_h) / 2.0).max(0.0);
-        let mut x = x0;
+        // スクロール範囲 = コンテンツがキャンバスより大きい分（収まっているときは 0 にクランプ）
+        let scroll_max_x = (group_w - f32::from(cb.size.width)).max(0.0);
+        let scroll_max_y = (group_h - f32::from(cb.size.height)).max(0.0);
+        self.scroll_x = self.scroll_x.clamp(0.0, scroll_max_x);
+        self.scroll_y = self.scroll_y.clamp(0.0, scroll_max_y);
+        // タイルは中央配置 x0/y0 からスクロール分だけずらして描く。
+        // 収まっているときは x0/y0 > 0（中央）かつ scroll = 0 なので従来どおり中央表示。
+        let mut x = x0 - self.scroll_x;
         let mut out = Vec::with_capacity(items.len());
         for (index, w, h) in items {
             out.push((
                 index,
                 Bounds {
-                    origin: Point::new(px(x), px(y0 + (group_h - h) / 2.0)),
+                    origin: Point::new(px(x), px(y0 - self.scroll_y + (group_h - h) / 2.0)),
                     size: size(px(w.max(1.0)), px(h.max(1.0))),
                 },
             ));
@@ -1258,6 +1276,18 @@ impl SpreadWindow {
             drag.current = ev.position;
             cx.notify();
         }
+    }
+
+    /// ホイールスクロール: 実寸表示などでコンテンツがキャンバスより大きいときに、
+    /// スクロールオフセットを動かす（収まっているときは canvas_tiles 側で 0 にクランプされる）。
+    fn canvas_scroll_wheel(&mut self, ev: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_count() == 0 {
+            return;
+        }
+        let delta = ev.delta.pixel_delta(px(40.0));
+        self.scroll_x -= f32::from(delta.x);
+        self.scroll_y -= f32::from(delta.y);
+        cx.notify();
     }
 
     fn canvas_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1523,6 +1553,8 @@ impl SpreadWindow {
         self.render_dims.clear();
         self.thumbs.clear();
         self.selected = None;
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
         self.drag = None;
         self.freehand = None;
         self.base_color = None;
@@ -1550,6 +1582,8 @@ impl SpreadWindow {
         self.fit_mode = ImageFitMode::FitWindow;
         self.fit_basis = None;
         self.offset = 0;
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
         if let Some(v) = view {
             if v.mode == "Single" {
                 self.mode = ViewMode::Single;
@@ -1723,6 +1757,8 @@ impl SpreadWindow {
             self.status = Some("表示: ウインドウに合わせて縮小".to_string());
             ImageFitMode::FitWindow
         };
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
         cx.notify();
     }
 
@@ -2057,7 +2093,8 @@ fn canvas(
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, cx.listener(SpreadWindow::canvas_mouse_down))
         .on_mouse_up(MouseButton::Left, cx.listener(SpreadWindow::canvas_mouse_up))
-        .on_mouse_move(cx.listener(SpreadWindow::canvas_mouse_move));
+        .on_mouse_move(cx.listener(SpreadWindow::canvas_mouse_move))
+        .on_scroll_wheel(cx.listener(SpreadWindow::canvas_scroll_wheel));
     for (index, rect) in &tiles {
         let Some(id) = this.page_at(*index) else { continue };
         let Some(image) = this.page_image(id) else { continue };
@@ -2180,6 +2217,62 @@ fn canvas(
         if let Some(drag) = &this.drag {
             row = row.child(crop_overlay(drag));
         }
+    }
+
+    // スクロールバー（コンテンツがキャンバスより大きいときだけ表示）。
+    // div スクロール（content_size ベース）では絶対配置のタイルが対象外のため、
+    // アプリ側でオフセットを管理し、はみ出し量からバー位置を描く。
+    let cb = this.canvas_bounds(window);
+    let (cw, ch) = {
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (_, rect) in &tiles {
+            let x0 = f32::from(rect.origin.x);
+            let y0 = f32::from(rect.origin.y);
+            let x1 = x0 + f32::from(rect.size.width);
+            let y1 = y0 + f32::from(rect.size.height);
+            min_x = min_x.min(x0);
+            max_x = max_x.max(x1);
+            min_y = min_y.min(y0);
+            max_y = max_y.max(y1);
+        }
+        (max_x - min_x, max_y - min_y)
+    };
+    let vw = f32::from(cb.size.width);
+    let vh = f32::from(cb.size.height);
+    const BAR_W: f32 = 6.0;
+    const BAR_COLOR: u32 = 0x9090a0aa;
+    if ch > vh {
+        let bar_h = ((vh * vh / ch).max(24.0)).min(vh);
+        let t = (this.scroll_y / (ch - vh)).clamp(0.0, 1.0);
+        let bar_y = t * (vh - bar_h);
+        row = row.child(
+            div()
+                .absolute()
+                .right(px(2.0))
+                .top(px(bar_y))
+                .w(px(BAR_W))
+                .h(px(bar_h))
+                .rounded_full()
+                .bg(rgba(BAR_COLOR)),
+        );
+    }
+    if cw > vw {
+        let bar_w = ((vw * vw / cw).max(24.0)).min(vw);
+        let t = (this.scroll_x / (cw - vw)).clamp(0.0, 1.0);
+        let bar_x = t * (vw - bar_w);
+        row = row.child(
+            div()
+                .absolute()
+                .left(px(bar_x))
+                .bottom(px(2.0))
+                .w(px(bar_w))
+                .h(px(BAR_W))
+                .rounded_full()
+                .bg(rgba(BAR_COLOR)),
+        );
     }
     row.into_any_element()
 }
