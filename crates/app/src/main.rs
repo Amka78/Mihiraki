@@ -224,8 +224,6 @@ const TOOLBAR_PARAM_H: f32 = 30.0;
 const TOOLBAR_EDIT_H: f32 = 30.0;
 /// 書き出し行の高さ
 const TOOLBAR_EXPORT_H: f32 = 30.0;
-/// 開くパネルの高さ
-const TOOLBAR_OPEN_H: f32 = 30.0;
 const CANVAS_PAD: f32 = 8.0;
 const TILE_GAP: f32 = 4.0;
 /// 右サイドパネル（ページ一覧）の幅
@@ -1027,7 +1025,7 @@ impl SpreadWindow {
 
     // ---- キャンバス（マウス）操作 ----
 
-    /// ツールバー領域の合計高さ（パラメータ行 / 開くパネルの有無で変わる）
+    /// ツールバー領域の合計高さ（パラメータ行 / 開くダイアログの有無には影響されない）
     fn toolbar_height(&self) -> f32 {
         TOOLBAR_R1_H
             + TOOLBAR_EDIT_H
@@ -1040,7 +1038,6 @@ impl SpreadWindow {
             } else {
                 0.0
             }
-            + if self.open_panel { TOOLBAR_OPEN_H } else { 0.0 }
     }
 
     /// キャンバス領域（ウィンドウ座標）。描画とマウス座標変換で共用。
@@ -1606,7 +1603,8 @@ impl SpreadWindow {
             let _ = this.update(&mut *cx, |this, cx| {
                 if let Some(path) = picked {
                     this.path_input = path.to_string_lossy().into_owned();
-                    this.path_input_active = false;
+                    // ダイアログ内のパス欄はアクティブのまま（Enter で即開ける）
+                    this.path_input_active = true;
                     cx.notify();
                 }
             });
@@ -1627,9 +1625,9 @@ impl SpreadWindow {
             "enter" => {
                 self.path_input_active = false;
                 let p = PathBuf::from(self.path_input.trim());
-                if !p.as_os_str().is_empty() {
-                    self.open_path(&p);
+                if !p.as_os_str().is_empty() && self.open_path(&p) {
                     self.path_input.clear();
+                    self.open_panel = false;
                 }
             }
             "backspace" => {
@@ -1895,6 +1893,7 @@ impl Render for SpreadWindow {
         div()
             .size_full()
             .bg(rgb(BG_WINDOW))
+            .relative()
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle(cx))
@@ -1909,14 +1908,15 @@ impl Render for SpreadWindow {
             .on_action(cx.listener(Self::toggle_fit_mode))
             // Explorer からのドラッグ&ドロップ（ディレクトリ・画像・.cbz/.epub/.miho）を開く
             .on_drop::<Vec<PathBuf>>(cx.listener(|this, paths: &Vec<PathBuf>, _w, cx| {
-                if let Some(first) = paths.first() {
-                    this.open_path(first);
+                if let Some(first) = paths.first() && this.open_path(first) {
+                    this.open_panel = false;
+                    this.path_input_active = false;
                 }
                 cx.notify();
             }))
-            // 開くパネルのパス入力（アクティブ中のみ処理、キーバインドへの伝播も止める）
+            // 開くダイアログのパス入力（ダイアログ表示中のみ処理、キーバインドへの伝播も止める）
             .on_key_down(cx.listener(|this, ev, _w, cx| {
-                if this.path_input_active {
+                if this.path_input_active || this.open_panel {
                     this.handle_path_key(ev, cx);
                 }
             }))
@@ -1932,6 +1932,12 @@ impl Render for SpreadWindow {
             )
             .child(toolbar(self, cx))
             .child(footer())
+            // 開くダイアログは最前面のモーダル（通常時は空要素で描画コストを抑える）
+            .child(if self.open_panel {
+                open_dialog(self, cx).into_any_element()
+            } else {
+                div().into_any_element()
+            })
     }
 }
 
@@ -1977,9 +1983,8 @@ fn header(
                     cx,
                     |this, _ev, _w, cx| {
                         this.open_panel = !this.open_panel;
-                        if this.open_panel {
-                            this.path_input_active = false;
-                        }
+                        // モーダルを開いたら即入力できるようパス欄をアクティブ化する
+                        this.path_input_active = this.open_panel;
                         cx.notify();
                     },
                 ))
@@ -2967,75 +2972,122 @@ fn toolbar(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Into
         bar = bar.child(param_row(this, cx));
     }
     bar = bar.child(export_row(this, cx));
-    if this.open_panel {
-        bar = bar.child(open_row(this, cx));
-    }
     bar.into_any_element()
 }
 
-/// 開くパネル: パス入力欄 + 最近開いた本 + ヒント。
-fn open_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
-    let mut row = div()
+/// 開くダイアログ（モーダル）: 全面スクリム + 中央パネル（パス入力欄 + 最近開いた本）。
+/// パネルは occlude で背面を遮断し、パネル外クリック（スクリム）で閉じる。
+fn open_dialog(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let mut panel = div()
+        .id("open-dialog")
+        .occlude()
         .flex()
-        .flex_row()
-        .items_center()
+        .flex_col()
         .gap_2()
-        .px_3()
-        .h(px(TOOLBAR_OPEN_H))
-        .child(div().text_xs().text_color(rgb(FG_DIM)).child("パス"))
-        .child(path_field(this, cx))
-        .child(tool_button("open-browse", "参照…", false, cx, |this, _ev, _w, cx| {
-            this.start_path_browse(cx);
-        }))
-        .child(tool_button("open-go", "開く", true, cx, |this, _ev, _w, cx| {
-            let p = PathBuf::from(this.path_input.trim());
-            if !p.as_os_str().is_empty() {
-                this.open_path(&p);
-                this.path_input.clear();
-            }
-            this.path_input_active = false;
-            cx.notify();
-        }));
+        .p_3()
+        .w(px(520.0))
+        .rounded_sm()
+        .bg(rgb(BG_PANEL))
+        .border_1()
+        .border_color(rgb(0x000000))
+        // タイトル行 + 閉じる
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(div().text_sm().text_color(rgb(FG)).child("本を開く"))
+                .child(tool_button("open-cancel", "✕", false, cx, |this, _ev, _w, cx| {
+                    this.path_input.clear();
+                    this.path_input_active = false;
+                    this.open_panel = false;
+                    cx.notify();
+                })),
+        )
+        // パス入力行
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("パス"))
+                .child(path_field(this, cx))
+                .child(tool_button("open-browse", "参照…", false, cx, |this, _ev, _w, cx| {
+                    this.start_path_browse(cx);
+                }))
+                .child(tool_button("open-go", "開く", true, cx, |this, _ev, _w, cx| {
+                    let p = PathBuf::from(this.path_input.trim());
+                    if !p.as_os_str().is_empty() && this.open_path(&p) {
+                        this.path_input.clear();
+                        this.path_input_active = false;
+                        this.open_panel = false;
+                    }
+                    cx.notify();
+                })),
+        );
 
     if !this.recent.is_empty() {
-        row = row
-            .child(div().w(px(8.0)))
-            .child(div().text_xs().text_color(rgb(FG_DIM)).child("最近"));
+        let mut recent = div().flex().flex_col().gap_1();
         for (i, path) in this.recent.clone().iter().enumerate() {
             let label = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
             let path = path.clone();
-            row = row.child(
+            recent = recent.child(
                 div()
                     .id(SharedString::from(format!("recent-{i}")))
                     .flex()
                     .items_center()
-                    .h(px(22.0))
+                    .h(px(24.0))
                     .px_2()
                     .rounded_sm()
                     .bg(rgb(BG_CANVAS))
                     .text_xs()
                     .text_color(rgb(FG))
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
-                        this.open_path(&path);
+                        if this.open_path(&path) {
+                            this.path_input_active = false;
+                            this.open_panel = false;
+                        }
                         cx.notify();
                     }))
                     .child(label),
             );
         }
+        panel = panel
+            .child(div().text_xs().text_color(rgb(FG_DIM)).child("最近"))
+            .child(recent);
     }
 
-    row = row
-        .child(div().flex_1())
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(FG_DIM))
-                .child("フォルダ・.cbz/.epub/.miho をドロップ、またはエンターで開く"),
-        );
-    row.into_any_element()
+    panel = panel.child(
+        div()
+            .text_xs()
+            .text_color(rgb(FG_DIM))
+            .child("フォルダ・.cbz/.epub/.miho をドロップ、またはエンターで開く"),
+    );
+
+    // 全面スクリム: パネル外クリックで閉じる。パネルは occlude なので
+    // パネル内クリックはここ（スクリム）まで伝播しない。
+    div()
+        .id("open-scrim")
+        .occlude()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000099))
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _w, cx| {
+            this.path_input_active = false;
+            this.open_panel = false;
+            cx.notify();
+        }))
+        .child(panel)
 }
 
 /// パス入力欄。クリックでアクティブ化（以後のキー入力がここへ流れる）。
