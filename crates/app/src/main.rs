@@ -172,11 +172,12 @@ struct FreehandState {
     current: Point<Pixels>,
 }
 
-/// 地色統一: 確定済みのフリーハンド範囲（アンカーページ基準の正規化座標 0..1）
+/// 地色統一: 確定済みの範囲（ページ index → そのページの正規化座標 0..1 の頂点列）。
+/// 見開きをまたいで指定した場合は、ページごとのポリゴンに分割して保持する。
 #[derive(Clone)]
 struct ColorPoly {
-    page_index: usize,
-    points: Vec<(f32, f32)>,
+    /// (ページ index, 正規化多角形の頂点列)。複数ページにまたがると 2 件以上になる。
+    polys: Vec<(usize, Vec<(f32, f32)>)>,
 }
 
 /// 地色統一の範囲の指定方法（すべて正規化多角形へ変換して扱う）
@@ -774,7 +775,8 @@ impl SpreadWindow {
         cx.notify();
     }
 
-    /// スポット除去: クリック位置を正規化し、適用範囲の各ページへ適用する
+    /// スポット除去: クリック位置を正規化し、**クリックしたページのみ**へ適用する
+    /// （見開き表示でも他ページには及ばない。地色統一と同じ「選択したページのみ」の原則）。
     fn apply_spot(&mut self, anchor: usize, x: u32, y: u32, cx: &mut Context<Self>) {
         let Some(aid) = self.page_at(anchor) else { return };
         let (aw, ah) = self.page_render_dims(aid);
@@ -783,21 +785,14 @@ impl SpreadWindow {
         let radius_frac = self.params.spot_radius as f32 / aw.max(1) as f32;
         // 適用した位置を記録（次の適用まで緑の輪郭で表示する）
         self.spot_applied = Some((anchor, fx, fy, radius_frac));
-        let mut applied = 0;
-        for i in self.scope_indices() {
-            let Some(id) = self.page_at(i) else { continue };
-            let (w, h) = self.page_render_dims(id);
-            let op = EditOp::SpotRemove {
-                x: (fx * w as f32).min(w.saturating_sub(1) as f32) as u32,
-                y: (fy * h as f32).min(h.saturating_sub(1) as f32) as u32,
-                radius: (radius_frac * w as f32).round().max(1.0) as u32,
-            };
-            if self.book.apply_op(id, op) {
-                applied += 1;
-            }
-        }
-        if applied > 0 {
-            self.status = Some(format!("{}・スポット除去を適用", self.scope_label()));
+        let (w, h) = (aw, ah);
+        let op = EditOp::SpotRemove {
+            x: (fx * w as f32).min(w.saturating_sub(1) as f32) as u32,
+            y: (fy * h as f32).min(h.saturating_sub(1) as f32) as u32,
+            radius: (radius_frac * w as f32).round().max(1.0) as u32,
+        };
+        if self.book.apply_op(aid, op) {
+            self.status = Some(format!("p.{}・スポット除去を適用", anchor + 1));
         }
         self.render_dims.clear();
         cx.notify();
@@ -823,9 +818,9 @@ impl SpreadWindow {
         self.status = Some(format!("基点色を選択: #{r:02X}{g:02X}{b:02X}"));
     }
 
-    /// 範囲を正規化多角形として確定する（新しい範囲なので適用値は 0 へ）。
-    fn set_color_poly(&mut self, poly: ColorPoly, message: String) {
-        self.color_poly = Some(poly);
+    /// 範囲をページごとの正規化多角形として確定する（新しい範囲なので適用値は 0 へ）。
+    fn set_color_poly(&mut self, polys: Vec<(usize, Vec<(f32, f32)>)>, message: String) {
+        self.color_poly = Some(ColorPoly { polys });
         self.color_applied = 0;
         self.status = Some(message);
     }
@@ -837,123 +832,164 @@ impl SpreadWindow {
         self.status = Some(message.into());
     }
 
-    /// フリーハンド描画を正規化座標の多角形へ確定する（アンカーページ基準）。
-    /// アンカーページ外へ出た頂点は無視する。頂点が 3 未満なら範囲をクリアし、
-    /// 無効だったことをステータスで知らせる（何も囲えていないと分かるように）。
+    /// フリーハンド描画をページごとの正規化多角形へ確定する。
+    /// 各頂点をその頂点が載っているページへ振り分け、3 頂点以上のページを採用する
+    /// （見開きをまたいだ囲いはページごとに分割される）。
+    /// 有効なページが 1 つも無ければ範囲をクリアし、無効だったことをステータスで知らせる。
     fn finalize_color_poly(&mut self, fh: &FreehandState, window: &mut Window) {
-        let Some(id) = self.page_at(fh.page_index) else {
-            self.invalid_color_poly("範囲が確定できませんでした（ページ上で囲ってください）");
-            return;
-        };
-        let (w, h) = self.page_render_dims(id);
-        if w == 0 || h == 0 {
-            self.invalid_color_poly("範囲が確定できませんでした（ページ上で囲ってください）");
-            return;
-        }
-        let mut pts = Vec::new();
+        // ページ → 頂点リスト（ウィンドウ座標を正規化して蓄積）
+        let mut by_page: Vec<(usize, Vec<(f32, f32)>)> = Vec::new();
         for &p in &fh.points {
             match self.point_to_image(p, window) {
-                Some((idx, x, y)) if idx == fh.page_index => {
-                    pts.push((x as f32 / w as f32, y as f32 / h as f32));
+                Some((idx, x, y)) => {
+                    let Some(id) = self.page_at(idx) else { continue };
+                    let (w, h) = self.page_render_dims(id);
+                    if w == 0 || h == 0 {
+                        continue;
+                    }
+                    match by_page.iter_mut().find(|(i, _)| *i == idx) {
+                        Some((_, pts)) => pts.push((x as f32 / w as f32, y as f32 / h as f32)),
+                        None => by_page.push((idx, vec![(x as f32 / w as f32, y as f32 / h as f32)])),
+                    }
                 }
                 _ => {}
             }
         }
-        let n = pts.len();
-        if n >= 3 {
-            self.set_color_poly(
-                ColorPoly {
-                    page_index: fh.page_index,
-                    points: pts,
-                },
-                format!("範囲を指定（{} 頂点、緑の囲い）。「適用（強める）」で基点色へ近づけます", n),
-            );
-        } else {
+        // 3 頂点以上あるページだけを採用（頂点数が足りないページは囲いとして無効）
+        let polys: Vec<(usize, Vec<(f32, f32)>)> = by_page
+            .into_iter()
+            .filter(|(_, pts)| pts.len() >= 3)
+            .collect();
+        if polys.is_empty() {
             self.invalid_color_poly(format!(
-                "範囲が小さすぎるかページの外で、囲いとして無効です（{} 頂点）。もう一度ドラッグしてください",
-                n
+                "範囲が小さすぎるかページの外で、囲いとして無効です。もう一度ドラッグしてください"
             ));
-        }
-    }
-
-    /// 矩形 / 円のドラッグを正規化多角形へ確定する（アンカーページ基準）。
-    /// アンカーページ以外へ出たドラッグは無効として扱う。
-    fn finalize_box_shape(&mut self, drag: DragState, window: &mut Window) {
-        let Some(id) = self.page_at(drag.page_index) else {
-            self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
-            return;
-        };
-        let (w, h) = self.page_render_dims(id);
-        let Some((idx0, x0, y0)) = self.point_to_image(drag.start, window) else {
-            self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
-            return;
-        };
-        let Some((idx1, x1, y1)) = self.point_to_image(drag.current, window) else {
-            self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
-            return;
-        };
-        if idx0 != drag.page_index || idx1 != drag.page_index || w == 0 || h == 0 {
-            self.invalid_color_poly("ドラッグがページの外へ出ています。もう一度指定してください");
             return;
         }
-        let poly = match self.range_shape {
-            RangeShape::Rect => {
-                let (rx0, ry0) = (x0.min(x1), y0.min(y1));
-                let (rx1, ry1) = (x0.max(x1), y0.max(y1));
-                let (rw, rh) = (
-                    rx1.saturating_sub(rx0),
-                    ry1.saturating_sub(ry0),
-                );
-                if rw < PULL_MIN_DRAG as u32 || rh < PULL_MIN_DRAG as u32 {
-                    self.invalid_color_poly("矩形が小さすぎます。もう一度ドラッグしてください");
-                    return;
-                }
-                vec![
-                    (rx0 as f32 / w as f32, ry0 as f32 / h as f32),
-                    (rx1 as f32 / w as f32, ry0 as f32 / h as f32),
-                    (rx1 as f32 / w as f32, ry1 as f32 / h as f32),
-                    (rx0 as f32 / w as f32, ry1 as f32 / h as f32),
-                ]
-            }
-            RangeShape::Circle => {
-                let radius = (((x1 as f32 - x0 as f32).powi(2) + (y1 as f32 - y0 as f32).powi(2))
-                    .sqrt())
-                .max(0.0);
-                if radius < PULL_MIN_DRAG {
-                    self.invalid_color_poly("円が小さすぎます。中心から外へドラッグしてください");
-                    return;
-                }
-                let cx = x0 as f32;
-                let cy = y0 as f32;
-                (0..CIRCLE_SEGMENTS)
-                    .map(|i| {
-                        let a = std::f32::consts::TAU * i as f32 / CIRCLE_SEGMENTS as f32;
-                        ((cx + radius * a.cos()) / w as f32, (cy + radius * a.sin()) / h as f32)
-                    })
-                    .collect()
-            }
-            _ => unreachable!("finalize_box_shape is only for Rect/Circle"),
-        };
-        let label = match self.range_shape {
-            RangeShape::Rect => "矩形",
-            _ => "円",
+        let total: usize = polys.iter().map(|(_, pts)| pts.len()).sum();
+        let pages = polys.len();
+        let label = if pages >= 2 {
+            format!("{} ページにまたがる範囲（合計 {} 頂点）", pages, total)
+        } else {
+            format!("{} 頂点", total)
         };
         self.set_color_poly(
-            ColorPoly {
-                page_index: drag.page_index,
-                points: poly,
-            },
+            polys,
+            format!("範囲を指定（{label}、緑の囲い）。「適用（強める）」で基点色へ近づけます"),
+        );
+    }
+
+    /// 矩形 / 円のドラッグをページごとの正規化多角形へ確定する。
+    /// 矩形はドラッグ矩形と各ページのタイル矩形の交差で分割（見開きをまたげる）。
+    /// 円は中心があるページ（ドラッグ開始ページ）にのみ適用する。
+    /// 有効なページが 1 つも無ければ範囲をクリアし、無効だったことをステータスで知らせる。
+    fn finalize_box_shape(&mut self, drag: DragState, window: &mut Window) {
+        // ドラッグ矩形をキャンバス座標系（ヘッダー除き）にしてから、各ページのタイルと交差させる
+        let dx0 = f32::from(drag.start.x).min(f32::from(drag.current.x));
+        let dx1 = f32::from(drag.start.x).max(f32::from(drag.current.x));
+        let dy0 = f32::from(drag.start.y).min(f32::from(drag.current.y)) - HEADER_H;
+        let dy1 = f32::from(drag.start.y).max(f32::from(drag.current.y)) - HEADER_H;
+
+        if self.range_shape == RangeShape::Circle {
+            // 円: 中心（開始点）のページのみに適用する（ページまたぎは円の分割にならないため）。
+            let Some((idx0, x0, y0)) = self.point_to_image(drag.start, window) else {
+                self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
+                return;
+            };
+            let Some(id) = self.page_at(idx0) else {
+                self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
+                return;
+            };
+            let (w, h) = self.page_render_dims(id);
+            if w == 0 || h == 0 {
+                self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
+                return;
+            }
+            // 描画中の円と同じくウィンドウ座標で半径を取り、表示スケールで画像 px に直して正規化する
+            let r_window = ((f32::from(drag.current.x) - f32::from(drag.start.x)).powi(2)
+                + (f32::from(drag.current.y) - f32::from(drag.start.y)).powi(2))
+            .sqrt();
+            let r_img = r_window / self.display_scale(window).max(0.01);
+            if r_img < PULL_MIN_DRAG {
+                self.invalid_color_poly("円が小さすぎます。中心から外へドラッグしてください");
+                return;
+            }
+            let cx = x0 as f32;
+            let cy = y0 as f32;
+            let poly: Vec<(f32, f32)> = (0..CIRCLE_SEGMENTS)
+                .map(|i| {
+                    let a = std::f32::consts::TAU * i as f32 / CIRCLE_SEGMENTS as f32;
+                    ((cx + r_img * a.cos()) / w as f32, (cy + r_img * a.sin()) / h as f32)
+                })
+                .collect();
+            self.set_color_poly(
+                vec![(idx0, poly)],
+                "円を指定（緑の囲い）。「適用（強める）」で基点色へ近づけます".to_string(),
+            );
+            return;
+        }
+
+        // 矩形: 各ページのタイルと交差させる（交差が一定サイズ以上のページへ分割）
+        let tiles = self.canvas_tiles(window);
+        let mut polys: Vec<(usize, Vec<(f32, f32)>)> = Vec::new();
+        for (index, rect) in tiles {
+            let (rx0, ry0) = (
+                f32::from(rect.origin.x),
+                f32::from(rect.origin.y),
+            );
+            let (rx1, ry1) = (
+                rx0 + f32::from(rect.size.width),
+                ry0 + f32::from(rect.size.height),
+            );
+            let ix0 = dx0.max(rx0);
+            let iy0 = dy0.max(ry0);
+            let ix1 = dx1.min(rx1);
+            let iy1 = dy1.min(ry1);
+            let (iw, ih) = (ix1 - ix0, iy1 - iy0);
+            if iw < PULL_MIN_DRAG || ih < PULL_MIN_DRAG {
+                continue;
+            }
+            let fx0 = ((ix0 - rx0) / (rx1 - rx0)).clamp(0.0, 1.0);
+            let fy0 = ((iy0 - ry0) / (ry1 - ry0)).clamp(0.0, 1.0);
+            let fx1 = ((ix1 - rx0) / (rx1 - rx0)).clamp(0.0, 1.0);
+            let fy1 = ((iy1 - ry0) / (ry1 - ry0)).clamp(0.0, 1.0);
+            polys.push((
+                index,
+                vec![
+                    (fx0, fy0),
+                    (fx1, fy0),
+                    (fx1, fy1),
+                    (fx0, fy1),
+                ],
+            ));
+        }
+        if polys.is_empty() {
+            self.invalid_color_poly("矩形が小さすぎるかページの外で、囲いとして無効です。もう一度ドラッグしてください");
+            return;
+        }
+        let pages = polys.len();
+        let label = if pages >= 2 {
+            format!("{} ページにまたがる矩形", pages)
+        } else {
+            "矩形".to_string()
+        };
+        self.set_color_poly(
+            polys,
             format!("{label}を指定（緑の囲い）。「適用（強める）」で基点色へ近づけます"),
         );
     }
 
     /// 多点指定: クリックで頂点を追加する。最初の点の近くをクリックすると確定する。
-    /// 別ページをクリックした場合は新しい多角形を始める。
+    /// 見開きの別ページをクリックした場合は同じ多角形へ頂点を追加し続ける
+    /// （確定後に finalize_color_poly がページごとに分割する）。
     fn polygon_click(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some((index, _, _)) = self.point_to_image(pos, window) else { return };
-        let continuing = matches!(&self.freehand, Some(fh) if fh.page_index == index);
+        let continuing = matches!(&self.freehand, Some(fh) if {
+            fh.page_index == index
+                || (self.current_slot().contains(&fh.page_index) && self.current_slot().contains(&index))
+        });
         if !continuing {
-            // 新しい多角形を始める
+            // 新しい多角形を始める（表示外のページをクリックした場合など）
             self.color_poly = None;
             self.freehand = Some(FreehandState {
                 page_index: index,
@@ -989,6 +1025,7 @@ impl SpreadWindow {
 
     /// 「適用（強める）」: 基点色 + 範囲で PullToBase を 1 ステップ適用する（強度 PULL_BASE_STEP）。
     /// 押すたびに履歴へ 1 件追加され、範囲内の色が基点色へ収束する。
+    /// 範囲はページごとのポリゴンに分割済みなので、各ページへ個別に適用する。
     /// 除外色は適用時点の一覧を op へスナップショットする（後から変えても適用済み履歴は変わらない）。
     fn apply_color_match(&mut self, cx: &mut Context<Self>) {
         let Some(base) = self.base_color else {
@@ -1001,14 +1038,45 @@ impl SpreadWindow {
             cx.notify();
             return;
         };
-        self.apply_scoped(EditOp::PullToBase {
-            base,
-            poly: poly.points,
-            strength: PULL_BASE_STEP,
-            exclude: self.exclude_colors.clone(),
-        });
+        let mut applied = 0;
+        let mut applied_pages = Vec::new();
+        for (page_index, pts) in &poly.polys {
+            let Some(id) = self.page_at(*page_index) else { continue };
+            if self.book.apply_op(
+                id,
+                EditOp::PullToBase {
+                    base,
+                    poly: pts.clone(),
+                    strength: PULL_BASE_STEP,
+                    exclude: self.exclude_colors.clone(),
+                },
+            ) {
+                applied += 1;
+                applied_pages.push(*page_index);
+            }
+        }
+        if applied > 0 {
+            let pages_label = if applied_pages.len() >= 2 {
+                format!(
+                    "p.{}",
+                    applied_pages
+                        .iter()
+                        .map(|i| (i + 1).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", p.")
+                )
+            } else {
+                format!("p.{}", applied_pages[0] + 1)
+            };
+            self.status = Some(format!("{pages_label}・地色統一を適用"));
+        } else {
+            self.status = Some("地色統一を適用できるページがありません".to_string());
+        }
         // 現在の範囲への適用回数を数える（新しい範囲を指定すると 0 に戻る）
-        self.color_applied += 1;
+        if applied > 0 {
+            self.color_applied += 1;
+        }
+        self.render_dims.clear();
         cx.notify();
     }
 
@@ -2164,21 +2232,23 @@ fn canvas(
             }
         }
     }
-    // 確定済みの範囲（緑の閉じた輪郭、全形状共通の正規化多角形）
+    // 確定済みの範囲（緑の閉じた輪郭、全形状共通の正規化多角形）。
+    // 見開きをまたいだ範囲はページごとのポリゴンに分割されているので、各ページに描く。
     if this.tool == Tool::ColorMatch {
         if let Some(poly) = &this.color_poly {
-            if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == poly.page_index) {
-                let pts: Vec<(f32, f32)> = poly
-                    .points
-                    .iter()
-                    .map(|&(fx, fy)| {
-                        (
-                            f32::from(rect.origin.x) + fx * f32::from(rect.size.width),
-                            f32::from(rect.origin.y) + fy * f32::from(rect.size.height),
-                        )
-                    })
-                    .collect();
-                row = row.child(poly_vertex_dots(&pts, COLOR_OK, 4.0, true));
+            for (page_index, pts) in &poly.polys {
+                if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == *page_index) {
+                    let canvas_pts: Vec<(f32, f32)> = pts
+                        .iter()
+                        .map(|&(fx, fy)| {
+                            (
+                                f32::from(rect.origin.x) + fx * f32::from(rect.size.width),
+                                f32::from(rect.origin.y) + fy * f32::from(rect.size.height),
+                            )
+                        })
+                        .collect();
+                    row = row.child(poly_vertex_dots(&canvas_pts, COLOR_OK, 4.0, true));
+                }
             }
         }
     }
@@ -2981,8 +3051,16 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                         .text_xs()
                         .text_color(rgb(if this.color_poly.is_some() { 0x3fb950 } else { FG_DIM }))
                         .child(match &this.color_poly {
-                            Some(p) if p.points.len() >= 3 => format!("{} 頂点（有効）", p.points.len()),
-                            _ => "未指定".to_string(),
+                            Some(p) => {
+                                let total: usize = p.polys.iter().map(|(_, pts)| pts.len()).sum();
+                                let pages = p.polys.len();
+                                if pages >= 2 {
+                                    format!("{} 頂点・{} ページ（有効）", total, pages)
+                                } else {
+                                    format!("{} 頂点（有効）", total)
+                                }
+                            }
+                            None => "未指定".to_string(),
                         }),
                 )
                 .child(div().w(px(12.0)))
