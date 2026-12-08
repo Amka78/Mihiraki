@@ -14,8 +14,8 @@ use std::sync::mpsc::TryRecvError;
 use gpui::{
     actions, div, img, App, Application, Bounds, ClickEvent, Context, FocusHandle, Focusable,
     KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    Point, Pixels, Render, RenderImage, SharedString, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, prelude::*, px, rgb, rgba, size,
+    PathPromptOptions, Point, Pixels, Render, RenderImage, SharedString, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, prelude::*, px, rgb, rgba, size,
 };
 use model::book::{Book, PageId};
 use model::export::{
@@ -1579,6 +1579,41 @@ impl SpreadWindow {
         }
     }
 
+    /// 「参照…」ボタン。OS のファイルダイアログを開き、選ばれたパスをパス入力欄へ入れる（確定は「開く」/エンター）。
+    /// ダイアログはプラットフォームのネイティブ実装（Windows: IFileOpenDialog 等）で非同期に表示される。
+    fn start_path_browse(&mut self, cx: &mut Context<SpreadWindow>) {
+        let options = PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(SharedString::from("開く")),
+        };
+        let this = cx.entity().downgrade();
+        App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
+            let picked = match cx.update(|app| app.prompt_for_paths(options)) {
+                Ok(rx) => match rx.await {
+                    Ok(Ok(Some(mut paths))) => {
+                        if !paths.is_empty() {
+                            Some(paths.remove(0))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let _ = this.update(&mut *cx, |this, cx| {
+                if let Some(path) = picked {
+                    this.path_input = path.to_string_lossy().into_owned();
+                    this.path_input_active = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 開くパネルのパス入力に対するキー処理（アクティブ中のみ呼ばれる）。
     fn handle_path_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
@@ -2949,6 +2984,9 @@ fn open_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Int
         .h(px(TOOLBAR_OPEN_H))
         .child(div().text_xs().text_color(rgb(FG_DIM)).child("パス"))
         .child(path_field(this, cx))
+        .child(tool_button("open-browse", "参照…", false, cx, |this, _ev, _w, cx| {
+            this.start_path_browse(cx);
+        }))
         .child(tool_button("open-go", "開く", true, cx, |this, _ev, _w, cx| {
             let p = PathBuf::from(this.path_input.trim());
             if !p.as_os_str().is_empty() {
