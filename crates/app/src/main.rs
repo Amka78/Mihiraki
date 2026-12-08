@@ -265,6 +265,11 @@ struct SpreadWindow {
     params: ParamState,
     /// トリミングのドラッグ中
     drag: Option<DragState>,
+    /// スポット除去: ホバー中の適用円プレビュー（ページ index, 正規化中心 fx, fy, 正規化半径）
+    spot_hover: Option<(usize, f32, f32, f32)>,
+    /// スポット除去: 最後に適用した円（ページ index, 正規化中心 fx, fy, 正規化半径）。
+    /// 適用範囲がどこだったかを示すため、次の適用まで保持する
+    spot_applied: Option<(usize, f32, f32, f32)>,
     /// 地色統一: フリーハンド範囲の描画中
     freehand: Option<FreehandState>,
     /// 地色統一: 基点色（ページをクリックしてサンプル）
@@ -368,6 +373,8 @@ impl SpreadWindow {
             params: ParamState::default(),
             drag: None,
             freehand: None,
+            spot_hover: None,
+            spot_applied: None,
             base_color: None,
             color_poly: None,
             color_mode: ColorToolMode::BaseColor,
@@ -763,6 +770,8 @@ impl SpreadWindow {
         let fx = x as f32 / aw.max(1) as f32;
         let fy = y as f32 / ah.max(1) as f32;
         let radius_frac = self.params.spot_radius as f32 / aw.max(1) as f32;
+        // 適用した位置を記録（次の適用まで緑の輪郭で表示する）
+        self.spot_applied = Some((anchor, fx, fy, radius_frac));
         let mut applied = 0;
         for i in self.scope_indices() {
             let Some(id) = self.page_at(i) else { continue };
@@ -1210,7 +1219,24 @@ impl SpreadWindow {
         }
     }
 
-    fn canvas_mouse_move(&mut self, ev: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn canvas_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // スポット除去: クリックしたら適用される範囲（半径 spot_radius の円）を
+        // ホバー位置にプレビューする。ページ外では消す。
+        if self.tool == Tool::SpotRemove {
+            self.spot_hover = self.point_to_image(ev.position, window).map(|(index, x, y)| {
+                let Some(id) = self.page_at(index) else {
+                    return (index, 0.0, 0.0, 0.0);
+                };
+                let (w, h) = self.page_render_dims(id);
+                let fx = x as f32 / w.max(1) as f32;
+                let fy = y as f32 / h.max(1) as f32;
+                // apply_spot と同じ「アンカーページ幅基準」の正規化半径
+                let r = self.params.spot_radius as f32 / w.max(1) as f32;
+                (index, fx, fy, r)
+            });
+            cx.notify();
+            return;
+        }
         // 地色統一: フリーハンド形状のときだけ一定間隔で頂点を蓄積する（多点はクリックのみ）
         let freehand_active = self.tool == Tool::ColorMatch
             && self.color_mode == ColorToolMode::Range
@@ -2120,6 +2146,35 @@ fn canvas(
         }
     }
 
+    // スポット除去: 適用範囲（円）を表示する。
+    // ホバー中は青い半透明の塗り（適用される場所）、適用済みは緑の輪郭（適用した場所）。
+    const SPOT_HOVER_FILL: u32 = 0x4f9cf933;
+    if this.tool == Tool::SpotRemove {
+        // ホバー中（クリックしたら適用される範囲のプレビュー）
+        if let Some((hindex, fx, fy, rf)) = this.spot_hover {
+            if let Some((_, hrect)) = tiles.iter().find(|(i, _)| *i == hindex) {
+                let hcenter = (
+                    f32::from(hrect.origin.x) + fx * f32::from(hrect.size.width),
+                    f32::from(hrect.origin.y) + fy * f32::from(hrect.size.height),
+                );
+                let hradius = rf * f32::from(hrect.size.width);
+                row = row.child(spot_circle_fill(hcenter, hradius, SPOT_HOVER_FILL));
+            }
+        }
+        // 適用済み（最後のクリック位置。次の適用まで保持）
+        if let Some((aindex, fx, fy, rf)) = this.spot_applied {
+            if let Some((_, arect)) = tiles.iter().find(|(i, _)| *i == aindex) {
+                let acenter = (
+                    f32::from(arect.origin.x) + fx * f32::from(arect.size.width),
+                    f32::from(arect.origin.y) + fy * f32::from(arect.size.height),
+                );
+                let aradius = rf * f32::from(arect.size.width);
+                let apts = spot_circle_points(acenter, aradius);
+                row = row.child(poly_vertex_dots(&apts, COLOR_OK, 3.0, true));
+            }
+        }
+    }
+
     // トリミング中の範囲表示（キャンバス座標系）
     if this.tool == Tool::Crop {
         if let Some(drag) = &this.drag {
@@ -2142,6 +2197,30 @@ fn crop_overlay(drag: &DragState) -> impl IntoElement {
         .border_1()
         .border_color(rgb(ACCENT))
         .bg(rgba(0x4f9cf933))
+}
+
+/// スポット除去: 適用範囲の円（塗りつぶし）。中心と半径はキャンバス座標。
+fn spot_circle_fill(center: (f32, f32), radius: f32, color: u32) -> impl IntoElement {
+    let (cx, cy) = center;
+    let d = (radius * 2.0).max(1.0);
+    div()
+        .absolute()
+        .left(px(cx - radius))
+        .top(px(cy - radius))
+        .w(px(d))
+        .h(px(d))
+        .rounded_full()
+        .bg(rgba(color))
+}
+
+/// スポット除去: 適用範囲の円（輪郭）の頂点列。poly_vertex_dots に渡して描く。
+fn spot_circle_points(center: (f32, f32), radius: f32) -> Vec<(f32, f32)> {
+    (0..CIRCLE_SEGMENTS)
+        .map(|i| {
+            let a = std::f32::consts::TAU * i as f32 / CIRCLE_SEGMENTS as f32;
+            (center.0 + radius * a.cos(), center.1 + radius * a.sin())
+        })
+        .collect()
 }
 
 /// 地色統一の範囲表示: キャンバス座標の頂点列をドットで描く。
