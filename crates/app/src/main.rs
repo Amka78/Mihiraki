@@ -134,8 +134,6 @@ enum ApplyScope {
     Right,
     /// 表示中のページだけ（見開き 2 枚、または単ページ 1 枚）
     Visible,
-    /// 全ページ
-    All,
 }
 
 /// 凍結（履歴焼き込み）の状態表示。
@@ -393,6 +391,8 @@ struct SpreadWindow {
     tool: Tool,
     /// 適用範囲
     scope: ApplyScope,
+    /// 一括適用対象のチェック状態（ページ index 分。右のページ一覧で切替）
+    checked: Vec<bool>,
     /// ページ挿入: 位置（前 = true / 後 = false）
     insert_before: bool,
     /// ページ挿入: 背景色（ページクリックでサンプル）。None なら未設定
@@ -526,6 +526,7 @@ impl SpreadWindow {
         } else if let Some(d) = source_dir.clone() {
             recent.push(d);
         }
+        let checked = vec![false; book.page_count()];
         Self {
             focus_handle,
             book,
@@ -537,6 +538,7 @@ impl SpreadWindow {
             thumbs: HashMap::new(),
             tool: Tool::None,
             scope: ApplyScope::Visible,
+            checked,
             insert_before: true,
             insert_color: None,
             insert_w: 1000,
@@ -818,15 +820,7 @@ impl SpreadWindow {
                 .map(|&i| vec![i])
                 .unwrap_or_default(),
             ApplyScope::Visible => self.current_slot(),
-            ApplyScope::All => (0..self.page_count()).collect(),
         }
-    }
-
-    fn scope_ids(&self) -> Vec<PageId> {
-        self.scope_indices()
-            .into_iter()
-            .filter_map(|i| self.page_at(i))
-            .collect()
     }
 
     /// 適用範囲の表示ラベル
@@ -860,21 +854,132 @@ impl SpreadWindow {
                     format!("p. {}", slot.first().map_or(1, |i| i + 1))
                 }
             }
-            ApplyScope::All => "全ページ".to_string(),
         }
+    }
+
+    // ---- 一括適用対象（チェック） ----
+
+    /// チェック ON のページ index 一覧（本の並び順）
+    fn checked_indices(&self) -> Vec<usize> {
+        (0..self.page_count())
+            .filter(|&i| self.checked.get(i).copied().unwrap_or(false))
+            .collect()
+    }
+
+    /// チェック ON の枚数
+    fn checked_count(&self) -> usize {
+        self.checked_indices().len()
+    }
+
+    /// ページ i のチェックをトグルする（一括適用対象）
+    fn toggle_checked(&mut self, i: usize) {
+        if i < self.checked.len() {
+            self.checked[i] = !self.checked[i];
+        }
+    }
+
+    /// 全ページをチェックする（一括適用対象）
+    fn select_all_checked(&mut self) {
+        self.checked = vec![true; self.page_count()];
+    }
+
+    /// チェックをすべて解除する
+    fn clear_all_checked(&mut self) {
+        self.checked = vec![false; self.page_count()];
+    }
+
+    /// 各スロットの左ページ（表示上の左。単独スロットは 1 枚目）だけをチェックする
+    fn select_left_checked(&mut self) {
+        self.checked = vec![false; self.page_count()];
+        for slot in self.slots() {
+            if let Some(&i) = slot.first()
+                && i < self.checked.len()
+            {
+                self.checked[i] = true;
+            }
+        }
+    }
+
+    /// 各スロットの右ページ（表示上の右）だけをチェックする
+    fn select_right_checked(&mut self) {
+        self.checked = vec![false; self.page_count()];
+        for slot in self.slots() {
+            if let Some(&i) = slot.get(1)
+                && i < self.checked.len()
+            {
+                self.checked[i] = true;
+            }
+        }
+    }
+
+    /// 指定ページ index 群へ操作を適用する（id 変換 + 適用 + 寸法キャッシュ無効化）。
+    /// 適用できたページ数を返す。
+    fn apply_to_pages(&mut self, indices: &[usize], op: EditOp) -> usize {
+        let ids: Vec<PageId> = indices.iter().filter_map(|&i| self.page_at(i)).collect();
+        let n = self.book.apply_op_to(&ids, op);
+        if n > 0 {
+            self.render_dims.clear();
+        }
+        n
     }
 
     /// 適用範囲へ操作を一括適用（回転・デスキュー・レベル・ノイズ・地色統一用）
     fn apply_scoped(&mut self, op: EditOp) {
-        let ids = self.scope_ids();
+        let ids = self.scope_indices();
         if ids.is_empty() {
             return;
         }
         let label = op.label();
-        self.book.apply_op_to(&ids, op);
-        // サイズが変わりうる操作のため、フィット基準の寸法キャッシュを無効化する
-        self.render_dims.clear();
+        self.apply_to_pages(&ids, op);
         self.status = Some(format!("{}・{}を適用", self.scope_label(), label));
+    }
+
+    /// チェック ON ページへ操作を一括適用（右パネル「一括適用」ボタン用）。
+    fn apply_checked(&mut self, op: EditOp) {
+        let indices = self.checked_indices();
+        let label = op.label();
+        let n = self.apply_to_pages(&indices, op);
+        if n == 0 {
+            self.status = Some(
+                "チェックしたページがありません（右のページ一覧でチェックしてください）".to_string(),
+            );
+            return;
+        }
+        self.status = Some(format!("チェック {} ページ・{}を適用", n, label));
+    }
+
+    /// 「一括適用」ボタン: 現在選択中のツールの適用操作を、チェック ON ページへ適用する。
+    /// 位置依存の操作（スポット除去・挿入）と表示を見ながら回す回転（±90°）は対象外。
+    fn bulk_apply(&mut self, cx: &mut Context<Self>) {
+        match self.tool {
+            Tool::Deskew | Tool::Level | Tool::Denoise | Tool::Resize => {
+                self.apply_param_checked(cx);
+            }
+            Tool::Crop => self.apply_crop_checked(cx),
+            Tool::GapFill => self.apply_gap_checked(cx),
+            Tool::ColorMatch => self.apply_color_checked(cx),
+            Tool::Watermark => self.apply_watermark(cx),
+            Tool::SpotRemove => {
+                self.status = Some(
+                    "スポット除去はページをクリックして適用します（一括適用の対象外です）".to_string(),
+                );
+                cx.notify();
+            }
+            Tool::Insert => {
+                self.status = Some(
+                    "ページ挿入は一括適用の対象外です（位置の前/後と「挿入」ボタンで行います）".to_string(),
+                );
+                cx.notify();
+            }
+            Tool::None => {
+                self.status = Some(
+                    "ツールを選択してください（選択中のツール操作をチェックしたページへ一括適用します）"
+                        .to_string(),
+                );
+                cx.notify();
+            }
+        }
+        cx.notify();
     }
 
     fn set_tool(&mut self, tool: Tool) {
@@ -963,39 +1068,50 @@ impl SpreadWindow {
         }
     }
 
-    /// パラメータ行の「適用」: デスキュー・レベル・ノイズ・リサイズを現在値で適用する
-    fn apply_param_tool(&mut self, cx: &mut Context<Self>) {
+    /// パラメータツールの現在値から操作を組み立てる（デスキュー・レベル・ノイズ・リサイズのみ）
+    fn param_op(&self) -> Option<EditOp> {
         let p = &self.params;
-        let op = match self.tool {
-            Tool::Deskew => EditOp::Deskew { degrees: p.deskew_deg },
-            Tool::Level => EditOp::Level {
+        match self.tool {
+            Tool::Deskew => Some(EditOp::Deskew { degrees: p.deskew_deg }),
+            Tool::Level => Some(EditOp::Level {
                 black: p.level_black,
                 white: p.level_white,
                 gamma: 1.0,
-            },
-            Tool::Denoise => EditOp::Denoise { strength: p.denoise },
-            Tool::Resize => EditOp::Resize {
+            }),
+            Tool::Denoise => Some(EditOp::Denoise { strength: p.denoise }),
+            Tool::Resize => Some(EditOp::Resize {
                 width: p.resize_w,
                 height: p.resize_h,
-            },
-            _ => return,
-        };
+            }),
+            _ => None,
+        }
+    }
+
+    /// パラメータ行の「適用」: デスキュー・レベル・ノイズ・リサイズを適用範囲（表示中/左/右）へ適用する
+    fn apply_param_tool(&mut self, cx: &mut Context<Self>) {
+        let Some(op) = self.param_op() else { return };
         self.apply_scoped(op);
         cx.notify();
     }
 
-    /// トリミング: 青枠をアンカーページの正規化矩形として、適用範囲の各ページへ適用する。
-    /// 「適用」ボタンで呼ばれる。適用後は枠を破棄し、次のクリックで作り直す。
-    fn apply_crop_frame(&mut self, cx: &mut Context<Self>) {
-        let Some(c) = self.crop else {
-            self.status = Some("画像をクリックして青枠を表示してください".to_string());
+    /// 一括適用: パラメータツールの現在値をチェック ON ページへ適用する
+    fn apply_param_checked(&mut self, cx: &mut Context<Self>) {
+        let Some(op) = self.param_op() else {
+            self.status = Some("このツールは一括適用の対象外です".to_string());
             cx.notify();
             return;
         };
+        self.apply_checked(op);
+        cx.notify();
+    }
+
+    /// 青枠をアンカーページの正規化矩形として、指定ページ index 群の各ページへ適用する。
+    /// 適用後は枠を破棄する。適用できたページ数を返す。
+    fn apply_crop_to(&mut self, indices: &[usize]) -> usize {
+        let Some(c) = self.crop else { return 0 };
         let Some(aid) = self.page_at(c.page_index) else {
             self.status = Some("枠のページが読み込めません".to_string());
-            cx.notify();
-            return;
+            return 0;
         };
         let (aw, ah) = self.page_render_dims(aid);
         let fx0 = c.x0 as f32 / aw.max(1) as f32;
@@ -1003,7 +1119,7 @@ impl SpreadWindow {
         let fx1 = c.x1 as f32 / aw.max(1) as f32;
         let fy1 = c.y1 as f32 / ah.max(1) as f32;
         let mut applied = 0;
-        for i in self.scope_indices() {
+        for &i in indices {
             let Some(id) = self.page_at(i) else { continue };
             let (w, h) = self.page_render_dims(id);
             let op = EditOp::Crop {
@@ -1016,12 +1132,44 @@ impl SpreadWindow {
                 applied += 1;
             }
         }
-        if applied > 0 {
-            self.status = Some(format!("{}・トリミングを適用", self.scope_label()));
-        }
         self.crop = None;
         self.crop_adjust = None;
         self.render_dims.clear();
+        applied
+    }
+
+    /// トリミング: 青枠を適用範囲（表示中/左/右）の各ページへ適用する。「適用」ボタンで呼ばれる。
+    fn apply_crop_frame(&mut self, cx: &mut Context<Self>) {
+        if self.crop.is_none() {
+            self.status = Some("画像をクリックして青枠を表示してください".to_string());
+            cx.notify();
+            return;
+        }
+        let indices = self.scope_indices();
+        let n = self.apply_crop_to(&indices);
+        if n > 0 {
+            self.status = Some(format!("{}・トリミングを適用", self.scope_label()));
+        }
+        cx.notify();
+    }
+
+    /// 一括適用: 青枠をチェック ON ページへ適用する。
+    fn apply_crop_checked(&mut self, cx: &mut Context<Self>) {
+        if self.crop.is_none() {
+            self.status = Some("画像をクリックして青枠を表示してください".to_string());
+            cx.notify();
+            return;
+        }
+        let indices = self.checked_indices();
+        if indices.is_empty() {
+            self.status = Some("チェックしたページがありません（右のページ一覧でチェックしてください）".to_string());
+            cx.notify();
+            return;
+        }
+        let n = self.apply_crop_to(&indices);
+        if n > 0 {
+            self.status = Some(format!("チェック {} ページ・トリミングを適用", n));
+        }
         cx.notify();
     }
 
@@ -1085,34 +1233,17 @@ impl SpreadWindow {
         ));
     }
 
-    /// 隙間処理: 確定済みの帯を適用範囲の各ページへ `EditOp::GapFill` として push する。
-    /// 色は適用時にそのページの端列から取るので、全ページ適用時はページごとの地色に合わせて埋まる。
-    fn apply_gap(&mut self, cx: &mut Context<Self>) {
-        let Some(g) = self.gap_bands.clone() else {
-            self.status = Some(
-                "見開きの谷側（2 枚の間）をドラッグして隙間の帯を指定してください".to_string(),
-            );
-            cx.notify();
-            return;
-        };
+    /// 隙間処理: 確定済みの帯を、指定ページ index 群の各ページへ `EditOp::GapFill` として push する。
+    /// 色は適用時にそのページの端列から取るので、ページごとの地色に合わせて埋まる。
+    /// 適用できたページ数を返す。
+    fn apply_gap_to(&mut self, indices: &[usize]) -> usize {
+        let Some(g) = self.gap_bands.clone() else { return 0 };
         if self.page_count() == 0 {
-            return;
+            return 0;
         }
-        let targets = self.scope_indices();
         let mut applied = 0;
         for band in &g.bands {
-            // 表示中/左/右: 帯があるページへ、全ページ: 全ページへ同じ帯を（ページごとに端の色で埋まる）
-            let pages: Vec<usize> = match self.scope {
-                ApplyScope::All => (0..self.page_count()).collect(),
-                _ => {
-                    if targets.contains(&band.page) {
-                        vec![band.page]
-                    } else {
-                        continue;
-                    }
-                }
-            };
-            for p in pages {
+            for &p in indices {
                 let Some(id) = self.page_at(p) else { continue };
                 let op = EditOp::GapFill {
                     x0: band.x0,
@@ -1126,12 +1257,74 @@ impl SpreadWindow {
                 }
             }
         }
-        self.render_dims.clear();
-        self.status = Some(if applied > 0 {
+        if applied > 0 {
+            self.render_dims.clear();
+        }
+        applied
+    }
+
+    /// 隙間処理「適用」: 確定済みの帯を適用範囲（表示中/左/右）のページへ適用する。
+    /// 帯が適用範囲のページに無ければ何もしない（帯のページへ範囲を合わせる運用）。
+    fn apply_gap(&mut self, cx: &mut Context<Self>) {
+        if self.gap_bands.is_none() {
+            self.status = Some(
+                "見開きの谷側（2 枚の間）をドラッグして隙間の帯を指定してください".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let targets = self.scope_indices();
+        // 適用範囲内にある帯だけを、その帯のページへ適用する
+        let mut band_apply = 0;
+        if let Some(g) = &self.gap_bands {
+            for band in &g.bands {
+                if !targets.contains(&band.page) {
+                    continue;
+                }
+                let op = EditOp::GapFill {
+                    x0: band.x0,
+                    y0: band.y0,
+                    x1: band.x1,
+                    y1: band.y1,
+                    dir: band.dir,
+                };
+                if let Some(id) = self.page_at(band.page)
+                    && self.book.apply_op(id, op)
+                {
+                    band_apply += 1;
+                }
+            }
+        }
+        if band_apply > 0 {
+            self.render_dims.clear();
+        }
+        self.status = Some(if band_apply > 0 {
             format!("{}・隙間埋めを適用", self.scope_label())
         } else {
             "適用範囲に隙間の帯がありません（帯のあるページへ適用範囲を合わせてください）".to_string()
         });
+        cx.notify();
+    }
+
+    /// 一括適用: 確定済みの各帯を、チェック ON ページの全ページへ適用する。
+    fn apply_gap_checked(&mut self, cx: &mut Context<Self>) {
+        if self.gap_bands.is_none() {
+            self.status = Some(
+                "見開きの谷側（2 枚の間）をドラッグして隙間の帯を指定してください".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let indices = self.checked_indices();
+        if indices.is_empty() {
+            self.status = Some("チェックしたページがありません（右のページ一覧でチェックしてください）".to_string());
+            cx.notify();
+            return;
+        }
+        let n = self.apply_gap_to(&indices);
+        if n > 0 {
+            self.status = Some(format!("チェック {} ページ・隙間埋めを適用", n));
+        }
         cx.notify();
     }
 
@@ -1493,6 +1686,64 @@ impl SpreadWindow {
         cx.notify();
     }
 
+    /// 一括適用: 地色統一の現在の基点色+範囲を、チェック ON ページの各ページへ適用する。
+    /// 範囲は正規化多角形なので、寸法の異なるチェックページにもそのまま効く。
+    fn apply_color_checked(&mut self, cx: &mut Context<Self>) {
+        let indices = self.checked_indices();
+        if indices.is_empty() {
+            self.status = Some("チェックしたページがありません（右のページ一覧でチェックしてください）".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(base) = self.base_color else {
+            self.status = Some("「基点色を設定」で基点色を選択してください".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(poly) = self.color_poly.clone() else {
+            self.status = Some("「範囲を指定」で適用範囲を指定してください".to_string());
+            cx.notify();
+            return;
+        };
+        if self.pull_strength_pct <= 0 {
+            self.status = Some("適用率が 0% です。「適用率」の + で上げてください".to_string());
+            cx.notify();
+            return;
+        }
+        let strength = self.pull_strength_pct as f32 / 100.0;
+        let mut applied = 0;
+        for &pageno in &indices {
+            let Some(id) = self.page_at(pageno) else { continue };
+            // チェックページごとに、確定済みの各範囲（全ページ分の多角形）を適用する
+            for (_, pts) in &poly.polys {
+                if self.book.apply_op(
+                    id,
+                    EditOp::PullToBase {
+                        base,
+                        poly: pts.clone(),
+                        strength,
+                        exclude: self.exclude_colors.clone(),
+                    },
+                ) {
+                    applied += 1;
+                }
+            }
+        }
+        if applied > 0 {
+            self.render_dims.clear();
+        }
+        self.status = Some(if applied > 0 {
+            format!(
+                "チェック {} ページ・地色統一を適用（適用率 {}%）",
+                self.checked_count(),
+                self.pull_strength_pct
+            )
+        } else {
+            "地色統一を適用できませんでした".to_string()
+        });
+        cx.notify();
+    }
+
     // ---- 透かし除去 ----
 
     /// 現在の透かし矩形（正規化座標）でページ index の画像を切り出す。
@@ -1624,7 +1875,14 @@ impl SpreadWindow {
         if self.page_count() == 0 {
             return;
         }
-        let ids: Vec<PageId> = self.book.pages().iter().map(|p| p.id()).collect();
+        // チェック ON ページだけに適用する（透かしが写っていないページを外せてスキップ扱いになる）
+        let indices = self.checked_indices();
+        if indices.is_empty() {
+            self.status = Some("チェックしたページがありません（右のページ一覧でチェックしてください）".to_string());
+            cx.notify();
+            return;
+        }
+        let ids: Vec<PageId> = indices.iter().filter_map(|&i| self.page_at(i)).collect();
         let op = EditOp::WatermarkRemove {
             x: t.x,
             y: t.y,
@@ -1637,7 +1895,7 @@ impl SpreadWindow {
         };
         let applied = self.book.apply_op_to(&ids, op);
         self.status = Some(format!(
-            "全ページ（{} 枚）に透かし除去を適用（強度 {:.0}%。透かしの無いページは自動でスキップ）",
+            "チェック {} ページに透かし除去を適用（強度 {:.0}%。透かしの無いページは自動でスキップ）",
             applied,
             self.watermark_strength * 100.0
         ));
@@ -2339,6 +2597,8 @@ impl SpreadWindow {
         {
             self.fit_basis = Some(b + 1);
         }
+        // チェック状態も挿入位置以降を +1 シフトし、挿入ページは未チェックにする
+        self.checked.insert(index.min(self.checked.len()), false);
         // 構造変更で参照がずれる一時状態（ページ index を保持するもの）はクリアする
         self.crop = None;
         self.crop_adjust = None;
@@ -2448,7 +2708,8 @@ impl SpreadWindow {
             cx.notify();
             return;
         }
-        let targets = self.scope_indices();
+        // チェック ON ページを対象にする（一括適用対象と同じ）
+        let targets = self.checked_indices();
         let has_work = targets
             .iter()
             .any(|&i| self.book.pages().get(i).is_some_and(|p| p.can_freeze()));
@@ -2495,7 +2756,7 @@ impl SpreadWindow {
             return;
         }
         let mut restored = 0;
-        for i in self.scope_indices() {
+        for i in self.checked_indices() {
             let Some(id) = self.page_at(i) else { continue };
             if self.book.page_mut(id).is_some_and(|p| p.unfreeze()) {
                 restored += 1;
@@ -2595,6 +2856,7 @@ impl SpreadWindow {
         self.watermark_strength = WM_STRENGTH_DEFAULT;
         self.watermark_preview = None;
         self.scope = ApplyScope::Visible;
+        self.checked = vec![false; self.page_count()];
         self.tool = Tool::None;
         self.params = ParamState::default();
         self.export_outcome = ExportOutcome::Idle;
@@ -3786,6 +4048,7 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
     for i in 0..count {
         let Some(id) = this.page_at(i) else { continue };
         let current = current_slot.contains(&i);
+        let checked = this.checked.get(i).copied().unwrap_or(false);
         let label = SharedString::from(format!("p.{}", i + 1));
 
         let mut thumb_box = div()
@@ -3814,14 +4077,107 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                 .px_1()
                 .py_1()
                 .rounded_sm()
-                .bg(rgb(if current { 0x2f4055 } else { BG_CANVAS }))
+                .bg(rgb(if current {
+                    0x2f4055
+                } else if checked {
+                    0x2d4a3a
+                } else {
+                    BG_CANVAS
+                }))
                 .on_click(cx.listener(move |this, _ev, _w, cx| this.jump_to(i, cx)))
+                // チェックボックス（一括適用対象のトグル。行クリック＝移動とは独立して効く）
+                .child(
+                    div()
+                        .id(SharedString::from(format!("check-{}", i)))
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(if checked { ACCENT } else { 0x3a4252 }))
+                        .bg(rgb(if checked { ACCENT } else { BG_CANVAS }))
+                        .on_click(cx.listener(move |this, _ev, _w, cx| {
+                            this.toggle_checked(i);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(if checked {
+                            div().text_xs().text_color(rgb(0xffffff)).child("✓").into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }),
+                )
                 .child(thumb_box)
                 .child(div().text_xs().text_color(rgb(FG)).child(label)),
         );
     }
 
+    // チェック操作（一括適用の対象選択）+ ページ一覧
     panel = panel
+        .child(
+            div()
+                .px_2()
+                .pt_2()
+                .pb_1()
+                .text_xs()
+                .text_color(rgb(FG_DIM))
+                .child("チェック（一括適用対象）"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .px_2()
+                .pb_1()
+                .child(tool_button("check-all", "全選択", false, cx, |this, _ev, _w, cx| {
+                    this.select_all_checked();
+                    cx.notify();
+                }))
+                .child(tool_button("check-none", "全解除", false, cx, |this, _ev, _w, cx| {
+                    this.clear_all_checked();
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .px_2()
+                .pb_1()
+                .child(tool_button("check-left", "左のみ", false, cx, |this, _ev, _w, cx| {
+                    this.select_left_checked();
+                    this.status = Some("見開きの左ページを一括選択（チェック）しました".to_string());
+                    cx.notify();
+                }))
+                .child(tool_button("check-right", "右のみ", false, cx, |this, _ev, _w, cx| {
+                    this.select_right_checked();
+                    this.status = Some("見開きの右ページを一括選択（チェック）しました".to_string());
+                    cx.notify();
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .pb_1()
+                // 一括適用: 現在選択中のツール操作をチェック ON ページへ適用する
+                .child(tool_button("bulk-apply", "一括適用", true, cx, |this, _ev, _w, cx| {
+                    this.bulk_apply(cx);
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(if this.checked_count() > 0 { ACCENT } else { FG_DIM }))
+                        .child(format!("{} 枚", this.checked_count())),
+                ),
+        )
         .child(
             div()
                 .px_2()
@@ -3829,7 +4185,7 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                 .pb_1()
                 .text_xs()
                 .text_color(rgb(FG_DIM))
-                .child("全ページ"),
+                .child("ページ一覧"),
         )
         .child(list);
     panel.into_any_element()
@@ -3904,8 +4260,8 @@ fn param_value(text: String) -> impl IntoElement {
         .child(text)
 }
 
-/// 編集行: 適用範囲（左/右/表示中/全ページ、単ページ表示中は左/右を非表示）+ 凍結 / 凍結を戻す。
-/// 凍結は選択中の適用範囲に従う（実行中は無効化・進捗を右端に表示）。
+/// 編集行: 適用範囲（左/右/表示中、単ページ表示中は左/右を非表示）+ 凍結 / 凍結を戻す。
+/// 凍結は右パネルでチェックしたページに一括適用する（実行中は無効化・進捗を右端に表示）。
 fn edit_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     // 「左」「右」の適用範囲は見開き系（見開き・表紙のみ単独）のときだけ意味を持つ
     let in_spread = matches!(this.mode, ViewMode::Spread | ViewMode::CoverSingle);
@@ -3943,14 +4299,6 @@ fn edit_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Int
                 return;
             }
             this.scope = ApplyScope::Visible;
-            this.freeze_state = FreezeState::Idle;
-            cx.notify();
-        }))
-        .child(tool_button("scope-all", "全ページ", this.scope == ApplyScope::All, cx, |this, _ev, _w, cx| {
-            if matches!(this.freeze_state, FreezeState::Running(_)) {
-                return;
-            }
-            this.scope = ApplyScope::All;
             this.freeze_state = FreezeState::Idle;
             cx.notify();
         }))
