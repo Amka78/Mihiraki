@@ -42,6 +42,10 @@ pub struct Page {
     /// 読み込み元の画像バイト列（保存時の無劣化書き出し用）。無ければフォールバックで再エンコードする。
     #[serde(skip)]
     source_bytes: Option<Vec<u8>>,
+    /// source が差し替えられるたびに増える世代カウンタ。レンダリング結果キャッシュの
+    /// 「元画像が同じか」の判定に使う（凍結・解除で source が変わる）。
+    #[serde(skip)]
+    source_gen: u64,
     history: EditHistory,
     /// 見開き表示で単独ページとして扱うか（表紙・挿絵の 1 枚差しなど）
     #[serde(default)]
@@ -57,6 +61,7 @@ impl Page {
             id,
             source,
             source_bytes: None,
+            source_gen: 0,
             history: EditHistory::new(),
             single_display: false,
             freeze_layers: Vec::new(),
@@ -69,6 +74,7 @@ impl Page {
             id,
             source,
             source_bytes: Some(source_bytes),
+            source_gen: 0,
             history: EditHistory::new(),
             single_display: false,
             freeze_layers: Vec::new(),
@@ -77,6 +83,11 @@ impl Page {
 
     pub fn id(&self) -> PageId {
         self.id
+    }
+
+    /// source の世代（凍結・解除で増える）。
+    pub fn source_gen(&self) -> u64 {
+        self.source_gen
     }
 
     /// 読み込み元の画像バイト列（プロジェクト保存時にそのまま使う）。
@@ -94,7 +105,10 @@ impl Page {
     }
 
     /// プロジェクト復元用: 保存済みの履歴（head 位置含む）をそのまま戻す。
-    pub fn set_history(&mut self, history: EditHistory) {
+    pub fn set_history(&mut self, mut history: EditHistory) {
+        // .miho にはプレフィックスハッシュが保存されないため、復元直後に再構築する
+        // （再構築しないと差分レンダリングが使えずフルリプレイに落ちるだけで、結果自体は正しい）。
+        history.rebuild_prefixes();
         self.history = history;
     }
 
@@ -183,6 +197,7 @@ impl Page {
             history: std::mem::take(&mut self.history),
         });
         self.source_bytes = new_bytes;
+        self.source_gen += 1;
         true
     }
 
@@ -195,8 +210,36 @@ impl Page {
         self.source = layer.source;
         self.source_bytes = layer.bytes;
         self.history = layer.history;
+        self.source_gen += 1;
         true
     }
+}
+
+/// ページのレンダリング結果キャッシュ。
+///
+/// キーは (source_gen, revision, キャッシュ時点の ops プレフィックス) の 3 つ。
+/// - revision が同じ → 同一状態なのでそのまま返す（O(1)）。
+/// - source_gen が同じで、キャッシュ時点の ops 列が現在の先頭列と一致する → キャッシュ画像へ
+///   追加分の ops だけ適用する（増分レンダリング。通常の追記・undo 後に redo で戻った場合）。
+/// - それ以外（undo でキャッシュ点より前に戻った・凍結/解除で source が変わった）→ 元画像から
+///   フルリプレイ。
+#[derive(Debug, Clone)]
+struct RenderCacheEntry {
+    source_gen: u64,
+    revision: u64,
+    /// キャッシュ画像が生成された時点の適用済み操作数。
+    prefix_len: usize,
+    /// キャッシュ時点のプレフィックスハッシュ（`EditHistory::prefix_hash(prefix_len)`）。
+    prefix_hash: u64,
+    image: DynamicImage,
+}
+
+/// サムネイル用縮小画像のキャッシュ。
+#[derive(Debug, Clone)]
+struct ThumbEntry {
+    source_gen: u64,
+    revision: u64,
+    image: DynamicImage,
 }
 
 /// 1 冊 = 1 プロジェクト。ページの並びと、レンダリング結果のキャッシュを持つ。
@@ -205,10 +248,10 @@ pub struct Book {
     title: String,
     next_page_id: u64,
     pages: Vec<Page>,
-    /// ページ ID → (revision, レンダリング結果)。revision が変わったら再合成。
-    rendered: HashMap<PageId, (u64, DynamicImage)>,
-    /// ページ ID → (revision, サムネイル用縮小画像)。revision が変わったら再合成。
-    thumbs: HashMap<PageId, (u64, DynamicImage)>,
+    /// ページ ID → レンダリング結果キャッシュ（増分レンダリング対応）。
+    rendered: HashMap<PageId, RenderCacheEntry>,
+    /// ページ ID → サムネイル用縮小画像キャッシュ。
+    thumbs: HashMap<PageId, ThumbEntry>,
 }
 
 impl Book {
@@ -310,47 +353,105 @@ impl Book {
         self.page_mut(id).map(|p| p.redo()).unwrap_or(false)
     }
 
-    /// レンダリング結果を revision キーでキャッシュして返す（Zed の snapshot の流儀）。
-    /// 履歴が変わっている場合のみ再合成する。
+    /// レンダリング結果を (source 世代, revision, ops プレフィックス) キーでキャッシュして返す。
+    ///
+    /// 履歴が変わっていれば前回キャッシュへ「追加分の ops」だけを適用して済ませる
+    /// （フルリプレイは undo でキャッシュ点より前に戻った場合や凍結/解除など source が
+    /// 変わった場合のみ）。非破壊: 元画像と履歴は書き換えない。
     pub fn render_page(&mut self, id: PageId) -> Option<&DynamicImage> {
-        let revision = self.page(id)?.revision();
-        let fresh = matches!(
-            self.rendered.get(&id),
-            Some((cached, _)) if *cached == revision
-        );
-        if !fresh {
-            let image = self.page(id)?.render();
-            self.rendered.insert(id, (revision, image));
+        let (src_gen, rev, head, head_hash) = {
+            let page = self.page(id)?;
+            let h = page.history();
+            (
+                page.source_gen(),
+                page.revision(),
+                h.head(),
+                h.prefix_hash(h.head()),
+            )
+        };
+        // 同一状態ならキャッシュをそのまま返す
+        if let Some(c) = self.rendered.get(&id)
+            && c.source_gen == src_gen
+            && c.revision == rev
+        {
+            return self.rendered.get(&id).map(|c| &c.image);
         }
-        self.rendered.get(&id).map(|(_, image)| image)
+        let image = {
+            // キャッシュ時点の ops 列が現在の先頭列と一致する場合のみ増分適用
+            let cached = self.rendered.get(&id).and_then(|c| {
+                let page = self.page(id)?;
+                let prefix_ok =
+                    c.source_gen == src_gen && c.prefix_len <= head
+                        && page.history().prefix_hash(c.prefix_len) == Some(c.prefix_hash);
+                if prefix_ok {
+                    Some((c.prefix_len, c.image.clone()))
+                } else {
+                    None
+                }
+            });
+            match cached {
+                Some((base_len, mut img)) => {
+                    let page = self.page(id)?;
+                    for op in &page.history().applied()[base_len..] {
+                        op.apply(&mut img);
+                    }
+                    img
+                }
+                None => {
+                    let page = self.page(id)?;
+                    let mut img = page.source().clone();
+                    for op in page.history().applied() {
+                        op.apply(&mut img);
+                    }
+                    img
+                }
+            }
+        };
+        self.rendered.insert(
+            id,
+            RenderCacheEntry {
+                source_gen: src_gen,
+                revision: rev,
+                prefix_len: head,
+                prefix_hash: head_hash.unwrap_or(0),
+                image,
+            },
+        );
+        self.rendered.get(&id).map(|c| &c.image)
     }
 
-    /// サムネイル用の縮小画像（revision キーでキャッシュ）。
+    /// サムネイル用の縮小画像（source 世代・revision キーでキャッシュ）。
     /// max_w×max_h の枠に縦横比を保って収まるよう縮小する（拡大はしない）。
+    /// フル画像は `render_page` のキャッシュを再利用する（二重にフルレンダーしない）。
     pub fn render_thumb(&mut self, id: PageId, max_w: u32, max_h: u32) -> Option<&DynamicImage> {
-        let revision = self.page(id)?.revision();
-        let fresh = matches!(
-            self.thumbs.get(&id),
-            Some((cached, _)) if *cached == revision
-        );
-        if !fresh {
-            let image = self.page(id)?.render();
-            let (w, h) = (image.width(), image.height());
+        let (src_gen, rev) = {
+            let page = self.page(id)?;
+            (page.source_gen(), page.revision())
+        };
+        if let Some(t) = self.thumbs.get(&id)
+            && t.source_gen == src_gen
+            && t.revision == rev
+        {
+            return self.thumbs.get(&id).map(|t| &t.image);
+        }
+        let thumb = {
+            let img = self.render_page(id)?;
+            let (w, h) = (img.width(), img.height());
             let scale = (max_w as f32 / w.max(1) as f32)
                 .min(max_h as f32 / h.max(1) as f32)
                 .min(1.0);
-            let thumb = if scale < 1.0 {
-                image.resize(
+            if scale < 1.0 {
+                img.resize(
                     (w as f32 * scale).round().max(1.0) as u32,
                     (h as f32 * scale).round().max(1.0) as u32,
                     image::imageops::FilterType::Triangle,
                 )
             } else {
-                image
-            };
-            self.thumbs.insert(id, (revision, thumb));
-        }
-        self.thumbs.get(&id).map(|(_, image)| image)
+                img.clone()
+            }
+        };
+        self.thumbs.insert(id, ThumbEntry { source_gen: src_gen, revision: rev, image: thumb });
+        self.thumbs.get(&id).map(|t| &t.image)
     }
 }
 
@@ -574,5 +675,100 @@ mod tests {
         let img = book.render_page(id).unwrap();
         assert_eq!((img.width(), img.height()), (1, 1));
         assert_eq!(img.to_rgb8().get_pixel(0, 0), &image::Rgb([9, 9, 9]));
+    }
+
+    /// 増分レンダリング: キャッシュ以降の新增分 ops だけを適用しても、
+    /// フルリプレイ（Page::render）と完全に同じ結果になる。
+    #[test]
+    fn render_delta_matches_full_replay() {
+        let mut book = Book::new("増分テスト");
+        let id = book.add_page(page_img(4, 2, [10, 20, 30]));
+        book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
+        let _ = book.render_page(id); // キャッシュ構築（head 1 の時点）
+
+        // 新增分（Crop 1 個）だけをキャッシュへ適用する経路
+        book.apply_op(id, EditOp::Crop { x: 1, y: 0, w: 2, h: 3 });
+        let delta = book.render_page(id).unwrap().clone();
+        let full = book.page(id).unwrap().render();
+        // 回転後の 2x4 へ crop はクランプされる: x=1, w=2.min(2-1)=1, h=3 → 1x3
+        assert_eq!((delta.width(), delta.height()), (1, 3));
+        assert_eq!(delta.to_rgb8(), full.to_rgb8());
+    }
+
+    /// undo/redo/別 ops への置き換えで増分キャッシュが正しく無効化される:
+    /// - undo でキャッシュ点より前に戻ったらフルリプレイ
+    /// - redo でキャッシュ点へ戻ったらキャッシュ再利用（同じ結果）
+    /// - head での別 ops への置き換えはハッシュ不一致でフルリプレイに落ちる
+    #[test]
+    fn render_cache_invalidates_on_undo_redo_and_replacement() {
+        let mut book = Book::new("キャッシュ無効化テスト");
+        let id = book.add_page(page_img(4, 2, [10, 20, 30]));
+
+        // head 1: 3x1 に crop → キャッシュ
+        book.apply_op(id, EditOp::Crop { x: 0, y: 0, w: 3, h: 1 });
+        let cached = book.render_page(id).unwrap().clone();
+        assert_eq!((cached.width(), cached.height()), (3, 1));
+
+        // undo でキャッシュ点より前に戻る → フルリプレイ（4x2 の元に戻る）
+        assert!(book.undo(id));
+        let restored = book.render_page(id).unwrap().clone();
+        assert_eq!((restored.width(), restored.height()), (4, 2));
+
+        // redo でキャッシュ点（head 1）へ戻る → 同じ ops 列なのでキャッシュ再利用
+        assert!(book.redo(id));
+        let redone = book.render_page(id).unwrap().clone();
+        assert_eq!((redone.width(), redone.height()), (3, 1));
+        assert_eq!(redone.to_rgb8(), cached.to_rgb8());
+
+        // head 1 で別の ops（Crop → Rotate）へ置き換え → ハッシュ不一致でフルリプレイ。
+        // 注意: apply は head より先を破棄するため、履歴は [Rotate{1}] のみ。
+        // 元画像 4x2 の 90° 回転 = 2x4（キャッシュの 3x1 へ回転を足すと 1x3 になり誤り）
+        assert!(book.undo(id));
+        book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
+        let replaced = book.render_page(id).unwrap().clone();
+        assert_eq!((replaced.width(), replaced.height()), (2, 4));
+
+        // さらに追記（Crop 1x1）しても増分で追従する
+        book.apply_op(id, EditOp::Crop { x: 0, y: 0, w: 1, h: 1 });
+        let appended = book.render_page(id).unwrap().clone();
+        assert_eq!((appended.width(), appended.height()), (1, 1));
+    }
+
+    /// 凍結・解除で source が差し替わると確実にフルリプレイへ落ちる
+    /// （source_gen キーによる無効化。履歴ハッシュだけでは検知できない）。
+    #[test]
+    fn render_cache_invalidates_across_freeze_unfreeze() {
+        let mut book = Book::new("凍結テスト");
+        let id = book.add_page(page_img(4, 2, [10, 20, 30]));
+        book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
+        let pre = book.render_page(id).unwrap().clone();
+        assert_eq!((pre.width(), pre.height()), (2, 4));
+
+        // 凍結: source が焼き込み結果へ差し替わり、履歴が空になる
+        let frozen = book.page(id).unwrap().render();
+        assert!(book.page_mut(id).unwrap().freeze_with(frozen.clone(), None));
+        let after_freeze = book.render_page(id).unwrap().clone();
+        assert_eq!((after_freeze.width(), after_freeze.height()), (2, 4));
+        assert_eq!(after_freeze.to_rgb8(), frozen.to_rgb8());
+
+        // 解除: 元の source と履歴が復元される（増分キャッシュは取り違えない）
+        assert!(book.page_mut(id).unwrap().unfreeze());
+        let restored = book.render_page(id).unwrap().clone();
+        assert_eq!((restored.width(), restored.height()), (2, 4));
+        assert_eq!(restored.to_rgb8(), pre.to_rgb8());
+    }
+
+    /// サムネイルはフル画像キャッシュ（render_page）を再利用しつつ、編集で正しく更新される。
+    #[test]
+    fn thumb_reuses_render_and_reflects_edits() {
+        let mut book = Book::new("サムネイルテスト");
+        let id = book.add_page(page_img(400, 800, [10, 10, 10]));
+        let t = book.render_thumb(id, 100, 100).unwrap().clone();
+        assert_eq!((t.width(), t.height()), (50, 100));
+
+        // 編集後は縮小画像も更新される（回転で寸法が入れ替わる）
+        book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
+        let t2 = book.render_thumb(id, 100, 100).unwrap().clone();
+        assert_eq!((t2.width(), t2.height()), (100, 50));
     }
 }

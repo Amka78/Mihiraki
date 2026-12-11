@@ -673,16 +673,13 @@ impl SpreadWindow {
         Some(image)
     }
 
-    /// 画像ピクセル寸法。キャッシュ優先、無ければ合成してキャッシュに載せる。
+    /// 画像ピクセル寸法。キャッシュ優先、無ければ合成（履歴 revision キャッシュ）して載せる。
     fn page_render_dims(&mut self, id: PageId) -> (u32, u32) {
         if let Some(&dims) = self.render_dims.get(&id) {
             return dims;
         }
-        let dims = match self.book.page(id) {
-            Some(page) => {
-                let img = page.render();
-                (img.width(), img.height())
-            }
+        let dims = match self.book.render_page(id) {
+            Some(img) => (img.width(), img.height()),
             None => (1, 1),
         };
         self.render_dims.insert(id, dims);
