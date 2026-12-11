@@ -66,7 +66,9 @@ impl ViewMode {
 /// 選択中の編集ツール
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
-    Rotate,
+    /// ツール未選択（キャンバスのクリック = ページ選択）。
+    /// ツールバーで選択中のツールをもう一度押すとここへ戻る
+    None,
     Deskew,
     Crop,
     Level,
@@ -84,7 +86,7 @@ enum Tool {
 impl Tool {
     fn label(self) -> &'static str {
         match self {
-            Tool::Rotate => "回転",
+            Tool::None => "選択",
             Tool::Deskew => "デスキュー",
             Tool::Crop => "トリミング",
             Tool::Level => "レベル",
@@ -99,13 +101,13 @@ impl Tool {
 
     /// パラメータ行を表示するツールか（回転は即時適用のため持たない）
     fn has_params(self) -> bool {
-        !matches!(self, Tool::Rotate)
+        !matches!(self, Tool::None)
     }
 
     /// ツールバーボタン用の一意 id
     fn id(self) -> &'static str {
         match self {
-            Tool::Rotate => "tool-rotate",
+            Tool::None => "tool-none",
             Tool::Deskew => "tool-deskew",
             Tool::Crop => "tool-crop",
             Tool::Level => "tool-level",
@@ -519,7 +521,7 @@ impl SpreadWindow {
             images: HashMap::new(),
             render_dims: HashMap::new(),
             thumbs: HashMap::new(),
-            tool: Tool::Rotate,
+            tool: Tool::None,
             scope: ApplyScope::Visible,
             params: ParamState::default(),
             drag: None,
@@ -1844,8 +1846,8 @@ impl SpreadWindow {
             return;
         }
         match self.tool {
-            Tool::Rotate => {
-                // ツールを選んでいないときはページを選択（単独表示切替の対象）
+            Tool::None => {
+                // ツール未選択: クリックはページを選択（単独表示切替の対象）
                 if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
                     self.selected = Some(index);
                     cx.notify();
@@ -2477,7 +2479,7 @@ impl SpreadWindow {
         self.watermark_strength = WM_STRENGTH_DEFAULT;
         self.watermark_preview = None;
         self.scope = ApplyScope::Visible;
-        self.tool = Tool::Rotate;
+        self.tool = Tool::None;
         self.params = ParamState::default();
         self.export_outcome = ExportOutcome::Idle;
         self.freeze_state = FreezeState::Idle;
@@ -3872,11 +3874,11 @@ fn edit_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Int
     row.into_any_element()
 }
 
-/// 編集ツールの選択ボタン群
+/// 編集ツールの選択ボタン群。選択中のツールをもう一度押すと解除（未選択 = ページ選択）。
+/// 回転（±90°）はデスキューのパラメータ行に統合したため、ここには置かない。
 fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     let mut group = div().flex().flex_row().items_center().gap_1();
     for tool in [
-        Tool::Rotate,
         Tool::Deskew,
         Tool::Crop,
         Tool::Level,
@@ -3893,7 +3895,12 @@ fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
             this.tool == tool,
             cx,
             move |this, _ev, _w, cx| {
-                this.set_tool(tool);
+                // 選択中のツールをもう一度押すと解除（未選択状態 = クリックでページ選択）
+                if this.tool == tool {
+                    this.set_tool(Tool::None);
+                } else {
+                    this.set_tool(tool);
+                }
                 cx.notify();
             },
         ));
@@ -4057,6 +4064,19 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 .child(param_value(format!("{:.1}°", this.params.deskew_deg)))
                 .child(stepper("dk-p01", "+0.1°", ParamNudge::Deskew(0.1), cx))
                 .child(stepper("dk-p1", "+1°", ParamNudge::Deskew(1.0), cx))
+                .child(div().w(px(10.0)))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("回転"))
+                .child(tool_button("dk-rot-ccw", "−90°", false, cx, |this, _ev, _w, cx| {
+                    // 適用範囲を ±90° 回転（R/L キーと同一動作・undo 可）
+                    this.apply_scoped(EditOp::Rotate { quarter_turns: -1 });
+                    this.deskew_line = None;
+                    cx.notify();
+                }))
+                .child(tool_button("dk-rot-cw", "+90°", false, cx, |this, _ev, _w, cx| {
+                    this.apply_scoped(EditOp::Rotate { quarter_turns: 1 });
+                    this.deskew_line = None;
+                    cx.notify();
+                }))
                 .child(div().w(px(10.0)))
                 .child(match &this.deskew_line {
                     Some(l) => div()
@@ -4384,7 +4404,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     cx.notify();
                 }));
         }
-        Tool::Rotate => {}
+        Tool::None => {}
     }
 
     let apply_label = "適用";
