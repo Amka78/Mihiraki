@@ -56,6 +56,10 @@ pub enum EditOp {
         y1: f32,
         dir: GapFillDir,
     },
+    /// 縦位置整列: ページ内容全体を上下へ移動し、移動元側に白を残す（縦位置のアライメント）。
+    /// dy は正規化座標（-1..1、正 = 内容を下方向へ移動 = 上端に白帯ができる）。
+    /// キャンバスサイズは元と同じ（シフトではみ出した部分は切り捨て）。
+    AlignShift { dy: f32 },
 }
 
 /// 隙間埋めの塗る向き。FillRight = 帯の左端（内容側）の色を右方向へ複製、
@@ -87,6 +91,7 @@ impl EditOp {
                 format!("透かし除去 {:.0}%", strength * 100.0)
             }
             EditOp::GapFill { .. } => "隙間埋め".to_string(),
+            EditOp::AlignShift { dy } => format!("縦整列 {:+.1}%", dy * 100.0),
         }
     }
 
@@ -153,6 +158,7 @@ impl EditOp {
             EditOp::GapFill { x0, y0, x1, y1, dir } => {
                 apply_gap_fill(img, *x0, *y0, *x1, *y1, *dir);
             }
+            EditOp::AlignShift { dy } => apply_align_shift(img, *dy),
         }
     }
 }
@@ -450,6 +456,40 @@ fn apply_gap_fill(img: &mut DynamicImage, x0: f32, y0: f32, x1: f32, y1: f32, di
             raw[o] = fill[0];
             raw[o + 1] = fill[1];
             raw[o + 2] = fill[2];
+        }
+    }
+    *img = DynamicImage::ImageRgba8(rgba);
+}
+
+/// 縦位置整列: ページ内容全体を dy（正規化・正 = 下方向）だけ上下へシフトし、
+/// 移動元側を白で埋める。キャンバスサイズは不変で、はみ出した部分は切り捨て。
+/// 行のコピーは生バッファの copy_within（memmove）で一括に行う。
+fn apply_align_shift(img: &mut DynamicImage, dy: f32) {
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return;
+    }
+    let shift = (dy.clamp(-1.0, 1.0) * h as f32).round() as i64;
+    if shift == 0 {
+        return;
+    }
+    let mut rgba = img.to_rgba8();
+    let stride = w as usize * 4;
+    let len = h as usize * stride;
+    let raw: &mut [u8] = &mut *rgba;
+    let s = shift.unsigned_abs() as usize;
+    let moved = (h as usize - s) * stride;
+    if shift > 0 {
+        // 内容が下へ移動: 行 [0, h-s) を行 [s, h) へコピーし、上側 s 行を白で埋める
+        raw.copy_within(0..moved, s * stride);
+        for px in raw[..s * stride].chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 255, 255, 255]);
+        }
+    } else {
+        // 内容が上へ移動: 行 [s, h) を行 [0, h-s) へコピーし、下側 s 行を白で埋める
+        raw.copy_within(s * stride..s * stride + moved, 0);
+        for px in raw[len - s * stride..].chunks_exact_mut(4) {
+            px.copy_from_slice(&[255, 255, 255, 255]);
         }
     }
     *img = DynamicImage::ImageRgba8(rgba);
@@ -918,5 +958,75 @@ mod tests {
         let back: EditOp = serde_json::from_str(&json).unwrap();
         assert_eq!(op, back);
         assert_eq!(back.label(), "隙間埋め");
+    }
+
+    #[test]
+    fn align_shift_moves_content_down_and_fills_white() {
+        // 3x4 のパターンを dy=+0.25（1 行）下へ → 上行は白、各行は 1 行下へ
+        let mut img = pattern(3, 4);
+        EditOp::AlignShift { dy: 0.25 }.apply(&mut img);
+        let rgb = img.to_rgb8();
+        assert_eq!((rgb.width(), rgb.height()), (3, 4));
+        for x in 0..3 {
+            assert_eq!(rgb.get_pixel(x, 0), &Rgb([255, 255, 255]));
+            assert_eq!(rgb.get_pixel(x, 1)[0], x as u8); // 元の行 0
+            assert_eq!(rgb.get_pixel(x, 3)[0], (x + 3 * 2) as u8); // 元の行 2
+        }
+    }
+
+    #[test]
+    fn align_shift_moves_content_up_and_fills_white() {
+        let mut img = pattern(3, 4);
+        EditOp::AlignShift { dy: -0.25 }.apply(&mut img);
+        let rgb = img.to_rgb8();
+        assert_eq!((rgb.width(), rgb.height()), (3, 4));
+        for x in 0..3 {
+            assert_eq!(rgb.get_pixel(x, 3), &Rgb([255, 255, 255]));
+            assert_eq!(rgb.get_pixel(x, 0)[0], (x + 3) as u8); // 元の行 1
+        }
+    }
+
+    #[test]
+    fn align_shift_zero_and_tiny_are_noop() {
+        let img = pattern(3, 4);
+        for dy in [0.0, 0.01, -0.01] {
+            let mut a = img.clone();
+            EditOp::AlignShift { dy }.apply(&mut a);
+            assert_eq!(a.to_rgb8(), img.to_rgb8(), "dy={dy}");
+        }
+    }
+
+    #[test]
+    fn align_shift_full_is_all_white() {
+        let mut img = pattern(3, 4);
+        EditOp::AlignShift { dy: 1.0 }.apply(&mut img);
+        let rgb = img.to_rgb8();
+        assert_eq!((rgb.width(), rgb.height()), (3, 4));
+        assert!(rgb.pixels().all(|p| *p == Rgb([255, 255, 255])));
+    }
+
+    #[test]
+    fn align_shift_scales_with_page_height() {
+        // 同じ dy（正規化）でもページ高さでシフト行数が変わる（4 行→1 行、8 行→2 行）
+        for (h, shift) in [(4u32, 1u32), (8, 2)] {
+            let mut img = DynamicImage::ImageRgb8(RgbImage::from_fn(3, h, |_, y| {
+                Rgb([if y == 0 { 10 } else { 200 }, 0, 0])
+            }));
+            EditOp::AlignShift { dy: 0.25 }.apply(&mut img);
+            let rgb = img.to_rgb8();
+            for x in 0..3 {
+                assert_eq!(rgb.get_pixel(x, 0), &Rgb([255, 255, 255]), "h={h}");
+                assert_eq!(rgb.get_pixel(x, shift)[0], 10, "h={h}");
+            }
+        }
+    }
+
+    #[test]
+    fn align_shift_serde_roundtrip() {
+        let op = EditOp::AlignShift { dy: -0.125 };
+        let json = serde_json::to_string(&op).unwrap();
+        let back: EditOp = serde_json::from_str(&json).unwrap();
+        assert_eq!(op, back);
+        assert_eq!(back.label(), "縦整列 -12.5%");
     }
 }

@@ -324,6 +324,46 @@ fn freeze_image_format(bytes: &[u8]) -> ExportImageFormat {
     }
 }
 
+/// 縦位置整列: スナップショットの対象ページから正規化矩形内の水平線を検出し、
+/// 基準縦位置 ref_y（正規化 0..1）との差 dy を求めるバックグラウンド計算。
+///
+/// 直線が検出できてかつ 0.5px 以上のシフトが必要なページだけ (index, dy) を返す
+/// （検出できない・すでに揃っている・デコード失敗のページは結果に含めない）。
+/// ページは互いに独立なので rayon で並列に計算する（進捗はチャンク単位で報告）。
+/// `progress(done, total)` の total は対象ページ数。
+pub fn compute_align_shifts(
+    snapshot: &BookSnapshot,
+    targets: &[usize],
+    rect: (f32, f32, f32, f32),
+    ref_y: f32,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Vec<(usize, f32)> {
+    let (x0, y0, x1, y1) = rect;
+    let total = targets.len();
+    let chunk = chunk_size();
+    let mut results = Vec::new();
+    let mut done = 0usize;
+    for slice in targets.chunks(chunk) {
+        let batch: Vec<(usize, f32)> = slice
+            .par_iter()
+            .filter_map(|&i| {
+                let snap = snapshot.pages.get(i)?;
+                let img = render_snapshot_page(snap).ok()?;
+                let y = crate::deskew::estimate_horiz_line_y(&img, x0, y0, x1, y1)?;
+                let dy = ref_y - y;
+                if (dy * img.height() as f32).abs() < 0.5 {
+                    return None;
+                }
+                Some((i, dy))
+            })
+            .collect();
+        done += slice.len();
+        results.extend(batch);
+        progress(done, total);
+    }
+    results
+}
+
 /// 全ページを履歴適用済みの画像として out_path へ書き出す。
 /// 既存ファイルは上書きする。成功時は Ok(())、失敗時は出力先に何も残さない。
 pub fn export_book(
@@ -948,6 +988,41 @@ mod tests {
         let results = compute_freeze(&snapshot, &[0], &mut |_, _| {}).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].index, 0);
+    }
+
+    #[test]
+    fn compute_align_shifts_detects_and_skips() {
+        use imageproc::drawing::draw_line_segment_mut;
+        fn page_with_line(y: f32) -> DynamicImage {
+            let mut img = RgbImage::from_pixel(500, 360, Rgb([255u8, 255, 255]));
+            draw_line_segment_mut(&mut img, (10.0, y), (490.0, y), Rgb([0u8, 0, 0]));
+            DynamicImage::ImageRgb8(img)
+        }
+        let p0 = page_with_line(100.0);
+        let ref_y = crate::deskew::estimate_horiz_line_y(&p0, 0.0, 0.0, 1.0, 1.0).unwrap();
+        let mut book = Book::new("t");
+        book.add_page(p0);
+        book.add_page(page_with_line(160.0));
+        book.add_page(page_img(500, 360, [255, 255, 255])); // 直線なし
+        let snapshot = book.export_snapshot();
+        let mut steps = Vec::new();
+        let results = compute_align_shifts(
+            &snapshot,
+            &[0, 1, 2],
+            (0.0, 0.0, 1.0, 1.0),
+            ref_y,
+            &mut |done, total| steps.push((done, total)),
+        );
+        // 0 枚目は基準と一致（dy≈0）、2 枚目は直線なし → 1 枚目だけ残る
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, 1);
+        assert!(
+            (results[0].1 - (-60.0 / 360.0)).abs() <= 0.01,
+            "dy={}",
+            results[0].1
+        );
+        // total は対象ページ数 = 3、最終ステップで done == total
+        assert_eq!(steps.last(), Some(&(3, 3)));
     }
 
     #[test]

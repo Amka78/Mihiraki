@@ -1,9 +1,10 @@
-//! 直線検出による傾き（スキュー）推定。
+//! 直線検出による傾き（スキュー）推定と縦位置の検出。
 //!
 //! ユーザーが指定した矩形範囲内の直線を Hough 変換で検出し、その直線が
 //! 水平（または垂直）になるために必要な回転角度を返す。回転そのものは
 //! 既存の [`EditOp::Deskew`](crate::ops::EditOp::Deskew) が行うため、
-//! ここでは角度の推定と補正角の計算だけを持つ。
+//! ここでは角度・縦位置の推定と補正角の計算だけを持つ。縦位置
+//! （[`estimate_horiz_line_y`]）は縦位置整列（[`EditOp::AlignShift`](crate::ops::EditOp::AlignShift)）で使う。
 
 use image::{DynamicImage, GrayImage};
 
@@ -31,6 +32,47 @@ pub fn estimate_line_angle(
     x1: f32,
     y1: f32,
 ) -> Option<f32> {
+    let (small, _, _, _) = scaled_crop(img, x0, y0, x1, y1)?;
+    let (best_m, _, _) = hough_best_line(&small, false)?;
+    // Hough の角度ビンは「線の法線」の角度（r = x cosθ + y sinθ が一定になる向き）。
+    // 直線の向き（x 軸から時計回り）は法線 + 90°（0..180 に正規化）。
+    Some((best_m as f32 + 90.0).rem_euclid(180.0))
+}
+
+/// 指定矩形（正規化座標 x0,y0-x1,y1）内の最も強い「ほぼ水平」な直線の縦位置を返す。
+///
+/// 縦位置は矩形の中心 x における直線の y を画像全体の高さで正規化した値（0..1）。
+/// 縦位置整列（ページ間で文字行・罫線の高さを揃える）に使う。水平から ±15° を
+/// 超えて傾いた直線は対象にせず、検出できないときは None。
+pub fn estimate_horiz_line_y(
+    img: &DynamicImage,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> Option<f32> {
+    let ih = img.height();
+    let (small, _, py0, scale) = scaled_crop(img, x0, y0, x1, y1)?;
+    let (best_m, best_d, rmax) = hough_best_line(&small, true)?;
+    // 法線角度 θ の直線 r = x cosθ + y sinθ を矩形中心 x で解いて y を求める
+    let theta = (best_m as f32).to_radians();
+    let (sin, cos) = theta.sin_cos();
+    let r = best_d as f32 - rmax as f32;
+    let cx = small.width() as f32 / 2.0;
+    let y_small = (r - cx * cos) / sin;
+    let y_page = py0 as f32 + y_small * scale;
+    Some((y_page / ih as f32).clamp(0.0, 1.0))
+}
+
+/// 正規化矩形を画像ピクセル座標へ変換して切り出し、最大辺まで縮小したグレースケール画像と
+/// （矩形左上のピクセル座標, 縮小率）を返す。範囲が小さすぎるときは None。
+fn scaled_crop(
+    img: &DynamicImage,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> Option<(GrayImage, u32, u32, f32)> {
     let (iw, ih) = (img.width(), img.height());
     if iw < 2 || ih < 2 {
         return None;
@@ -54,11 +96,12 @@ pub fn estimate_line_angle(
         ((ch as f32 / scale) as u32).max(1),
     );
     let small = crop.resize_exact(sw, sh, image::imageops::FilterType::Triangle);
-    estimate_line_angle_grayscale(&small.to_luma8())
+    Some((small.to_luma8(), px0, py0, scale))
 }
 
-/// グレースケール画像の直線角度を返す（共通の検出コア・テスト用に公開しない）。
-fn estimate_line_angle_grayscale(gray: &GrayImage) -> Option<f32> {
+/// Hough 変換で最も強い直線を探す共通コア。(法線角度ビン 0..180, 距離ビン, rmax) を返す。
+/// horiz_only のときは法線角度 75..=105°（直線の向きが水平 ±15°）のビンだけを採用する。
+fn hough_best_line(gray: &GrayImage, horiz_only: bool) -> Option<(usize, u32, u32)> {
     // Canny でエッジを検出
     let edges = imageproc::edges::canny(gray, CANNY_LOW, CANNY_HIGH);
     let (w, h) = edges.dimensions();
@@ -90,15 +133,18 @@ fn estimate_line_angle_grayscale(gray: &GrayImage) -> Option<f32> {
     if edge_count < MIN_EDGE_PIXELS {
         return None;
     }
-    // 最大票のセルの角度を採用
+    // 最大票のセルを採用（horiz_only は水平 ±15° の法線ビンに限定）
+    let m_range = if horiz_only { 75..=105 } else { 0..=179 };
     let mut best_m = 0usize;
+    let mut best_d = 0u32;
     let mut best_vote = 0u32;
-    for m in 0..180 {
+    for m in m_range {
         for d in 0..acc_w {
             let v = acc[(d as usize) * 180 + m];
             if v > best_vote {
                 best_vote = v;
                 best_m = m;
+                best_d = d;
             }
         }
     }
@@ -106,9 +152,7 @@ fn estimate_line_angle_grayscale(gray: &GrayImage) -> Option<f32> {
     if best_vote < min_vote {
         return None;
     }
-    // Hough の角度ビンは「線の法線」の角度（r = x cosθ + y sinθ が一定になる向き）。
-    // 直線の向き（x 軸から時計回り）は法線 + 90°（0..180 に正規化）。
-    Some((best_m as f32 + 90.0).rem_euclid(180.0))
+    Some((best_m, best_d, rmax))
 }
 
 /// 直線の角度（0..180、x 軸から時計回り）を、最も近い方位（水平 0°/180° または
@@ -228,5 +272,64 @@ mod tests {
         crate::ops::EditOp::Deskew { degrees: fix }.apply(&mut restored);
         let after = estimate_line_angle(&restored, 0.0, 0.0, 1.0, 1.0).unwrap();
         assert!(after <= 2.0 || after >= 178.0, "after {after}");
+    }
+
+    #[test]
+    fn detects_horizontal_line_y() {
+        // 500x360 の y=120 の水平線 → 120/360
+        let img = panel_with_line(500, 360, (10.0, 120.0), (490.0, 120.0));
+        let y = estimate_horiz_line_y(&img, 0.0, 0.0, 1.0, 1.0).unwrap();
+        assert!((y - 120.0 / 360.0).abs() <= 0.01, "got {y}");
+    }
+
+    #[test]
+    fn detects_horizontal_line_y_in_subrect() {
+        // 部分矩形 (0, 0.4)-(1, 0.8) 内の y=200 の線 → 画像全体で正規化した位置
+        let img = panel_with_line(500, 360, (10.0, 200.0), (490.0, 200.0));
+        let y = estimate_horiz_line_y(&img, 0.0, 0.4, 1.0, 0.8).unwrap();
+        assert!((y - 200.0 / 360.0).abs() <= 0.01, "got {y}");
+    }
+
+    #[test]
+    fn horiz_line_y_tracks_shift() {
+        // 60px 下にずれた線は検出位置も 60/360 ずれる
+        let a = panel_with_line(500, 360, (10.0, 100.0), (490.0, 100.0));
+        let b = panel_with_line(500, 360, (10.0, 160.0), (490.0, 160.0));
+        let ya = estimate_horiz_line_y(&a, 0.0, 0.0, 1.0, 1.0).unwrap();
+        let yb = estimate_horiz_line_y(&b, 0.0, 0.0, 1.0, 1.0).unwrap();
+        assert!(((yb - ya) - 60.0 / 360.0).abs() <= 0.01, "ya={ya} yb={yb}");
+    }
+
+    #[test]
+    fn slightly_tilted_line_y_at_center() {
+        // 3° 傾いた直線も水平扱いで検出し、矩形中心 x での y（= 中心）を返す
+        let img = line_at(500, 360, 3.0);
+        let y = estimate_horiz_line_y(&img, 0.0, 0.0, 1.0, 1.0).unwrap();
+        assert!((y - 0.5).abs() <= 0.02, "got {y}");
+    }
+
+    #[test]
+    fn vertical_line_is_not_horizontal() {
+        let img = line_at(500, 360, 90.0);
+        assert!(estimate_horiz_line_y(&img, 0.0, 0.0, 1.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn no_horizontal_line_on_blank() {
+        let img = ImageBuffer::from_pixel(200, 200, Rgb([255u8, 255, 255]));
+        let img = DynamicImage::ImageRgb8(img);
+        assert!(estimate_horiz_line_y(&img, 0.0, 0.0, 1.0, 1.0).is_none());
+    }
+
+    #[test]
+    fn align_shift_roundtrip_matches_reference() {
+        // y=160 の線を基準 y=100 へ AlignShift で揃えると、再検出が基準に一致する
+        let reference = panel_with_line(500, 360, (10.0, 100.0), (490.0, 100.0));
+        let mut page = panel_with_line(500, 360, (10.0, 160.0), (490.0, 160.0));
+        let ref_y = estimate_horiz_line_y(&reference, 0.0, 0.0, 1.0, 1.0).unwrap();
+        let y = estimate_horiz_line_y(&page, 0.0, 0.0, 1.0, 1.0).unwrap();
+        crate::ops::EditOp::AlignShift { dy: ref_y - y }.apply(&mut page);
+        let after = estimate_horiz_line_y(&page, 0.0, 0.0, 1.0, 1.0).unwrap();
+        assert!((after - ref_y).abs() <= 0.01, "after {after} ref {ref_y}");
     }
 }
