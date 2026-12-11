@@ -1860,44 +1860,59 @@ impl SpreadWindow {
                 }
             }
             Tool::Crop => {
-                if let Some((index, ix, iy)) = self.point_to_image(ev.position, window) {
-                    let Some(id) = self.page_at(index) else { return };
-                    let (w, h) = self.page_render_dims(id);
-                    // クリックで青枠を作る・既存枠の辺/角/内側をつかむ
-                    let (frame, handle, fresh) = match self.crop.filter(|c| c.page_index == index) {
-                        Some(c) => match self.crop_handle_at(ev.position, window) {
-                            Some(h) => (c, h, false),
-                            // 枠の外側クリック: 枠を画像全体へ戻して作り直す
-                            None => {
-                                let f = CropFrame::full(index, w, h);
-                                (f, CropHandle::Move, true)
-                            }
-                        },
-                        // 初回クリック: 画像全体に青枠を表示
+                // 画像内クリックでページを決める。画像の外でも、既存枠の辺/角の反応領域内
+                // （±10px/±13px、枠の上側・角の外側半分は画像の外に出る）ならその枠の
+                // ページとして扱い、ハンドルを掴めるようにする。
+                let handle = self.crop_handle_at(ev.position, window);
+                let hit = self.point_to_image(ev.position, window);
+                let index = match hit {
+                    Some((index, _, _)) => Some(index),
+                    None => (handle.is_some()).then(|| self.crop.map(|c| c.page_index)).flatten(),
+                };
+                let Some(index) = index else { return };
+                let Some(id) = self.page_at(index) else { return };
+                let (w, h) = self.page_render_dims(id);
+                // ドラッグ開始の画像座標（画像外クリックは画像端へクランプして使う）
+                let start = match hit {
+                    Some((_, ix, iy)) => (ix as f32, iy as f32),
+                    None => self
+                        .point_to_page_image(ev.position, index, window)
+                        .unwrap_or((w as f32 / 2.0, h as f32 / 2.0)),
+                };
+                // クリックで青枠を作る・既存枠の辺/角/内側をつかむ
+                let (frame, fresh) = match self.crop.filter(|c| c.page_index == index) {
+                    Some(c) => match handle {
+                        Some(_) => (c, false),
+                        // 枠の外側クリック: 枠を画像全体へ戻して作り直す
                         None => {
                             let f = CropFrame::full(index, w, h);
-                            (f, CropHandle::Move, true)
+                            (f, true)
                         }
-                    };
-                    self.crop = Some(frame);
-                    self.crop_adjust = Some(CropAdjust {
-                        handle,
-                        frame,
-                        start: (ix as f32, iy as f32),
-                    });
-                    self.drag = Some(DragState {
-                        page_index: index,
-                        start: ev.position,
-                        current: ev.position,
-                    });
-                    if fresh {
-                        self.status = Some(format!(
-                            "p.{} に青枠を表示。枠の辺・角をドラッグして調整し「適用」で確定",
-                            index + 1
-                        ));
+                    },
+                    // 初回クリック: 画像全体に青枠を表示
+                    None => {
+                        let f = CropFrame::full(index, w, h);
+                        (f, true)
                     }
-                    cx.notify();
+                };
+                self.crop = Some(frame);
+                self.crop_adjust = Some(CropAdjust {
+                    handle: handle.unwrap_or(CropHandle::Move),
+                    frame,
+                    start,
+                });
+                self.drag = Some(DragState {
+                    page_index: index,
+                    start: ev.position,
+                    current: ev.position,
+                });
+                if fresh {
+                    self.status = Some(format!(
+                        "p.{} に青枠を表示。枠の辺・角をドラッグして調整し「適用」で確定",
+                        index + 1
+                    ));
                 }
+                cx.notify();
             }
             Tool::SpotRemove => {
                 if let Some((index, x, y)) = self.point_to_image(ev.position, window) {
@@ -2488,6 +2503,8 @@ impl SpreadWindow {
             let slots = self.slot_count();
             self.offset = v.offset.min(slots.saturating_sub(1));
             self.fit_basis = v.basis.filter(|&b| b < self.page_count());
+            // 見開きの左右反転（表示のみ）も復元する（旧 .miho は default false）
+            self.flip_spread = v.flip_spread;
         }
     }
 
@@ -2517,6 +2534,7 @@ impl SpreadWindow {
                 ImageFitMode::ActualSize => "ActualSize".to_string(),
             },
             basis: self.fit_basis,
+            flip_spread: self.flip_spread,
         };
         let Some(path) = self.save_path() else {
             self.status = Some("保存先が決まりません（本を読み込んでください）".to_string());

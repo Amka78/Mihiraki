@@ -83,6 +83,9 @@ pub struct ViewState {
     /// フィットの縮小基準ページ（None = 自動: 縦最大）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<usize>,
+    /// 見開きの左右反転（表示のみ。旧 .miho には無いので default false）
+    #[serde(default)]
+    pub flip_spread: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -326,6 +329,7 @@ mod tests {
             offset: 1,
             fit: "ActualSize".to_string(),
             basis: None,
+            flip_spread: true,
         };
 
         let dir = tempfile::tempdir().unwrap();
