@@ -222,6 +222,50 @@ struct GapBands {
     bands: Vec<GapBand>,
 }
 
+/// トリミング: 調整中の青枠（アンカーページと画像ピクセル座標の矩形）。
+/// クリックで画像全体に枠を表示し、辺・角をドラッグして縮小し「適用」で確定する。
+#[derive(Clone, Copy)]
+struct CropFrame {
+    page_index: usize,
+    x0: u32,
+    y0: u32,
+    x1: u32,
+    y1: u32,
+}
+
+impl CropFrame {
+    fn full(page_index: usize, w: u32, h: u32) -> Self {
+        Self {
+            page_index,
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        }
+    }
+}
+
+/// トリミング: 青枠の調整対象（四隅 / 四辺 / 枠全体の移動）
+#[derive(Clone, Copy)]
+enum CropHandle {
+    /// 四隅（0=左上, 1=右上, 2=右下, 3=左下）
+    Corner(usize),
+    /// 四辺（0=上, 1=右, 2=下, 3=左）
+    Edge(usize),
+    /// 枠全体の移動
+    Move,
+}
+
+/// トリミング: 進行中の枠調整。マウス移動量をドラッグ開始時の辺・角へ反映する
+#[derive(Clone, Copy)]
+struct CropAdjust {
+    handle: CropHandle,
+    /// ドラッグ開始時の枠（画像 px）
+    frame: CropFrame,
+    /// ドラッグ開始時のマウス位置（画像 px）
+    start: (f32, f32),
+}
+
 /// 地色統一: フリーハンド範囲の描画中状態（ウィンドウ座標の頂点列）
 struct FreehandState {
     /// 描画開始ページの index
@@ -341,6 +385,12 @@ struct SpreadWindow {
     params: ParamState,
     /// トリミングのドラッグ中
     drag: Option<DragState>,
+    /// トリミング: 現在の青枠（画像全体から縮小していく）
+    crop: Option<CropFrame>,
+    /// トリミング: 進行中の枠調整（辺・角・移動）
+    crop_adjust: Option<CropAdjust>,
+    /// 見開きの左右反転（表示のみ。全見開きスロットで左右が入れ替わる）
+    flip_spread: bool,
     /// スポット除去: ホバー中の適用円プレビュー（ページ index, 正規化中心 fx, fy, 正規化半径）
     spot_hover: Option<(usize, f32, f32, f32)>,
     /// スポット除去: 最後に適用した円（ページ index, 正規化中心 fx, fy, 正規化半径）。
@@ -469,6 +519,9 @@ impl SpreadWindow {
             scope: ApplyScope::Visible,
             params: ParamState::default(),
             drag: None,
+            crop: None,
+            crop_adjust: None,
+            flip_spread: false,
             freehand: None,
             spot_hover: None,
             spot_applied: None,
@@ -523,6 +576,7 @@ impl SpreadWindow {
 
     /// 表示スロット列。見開きでは単独指定ページを 1 頁スロット、他を 2 頁スロットに分割する
     /// （全単独・表紙のみ単独は全体設定で決まる）。ページ index の並びで返す。
+    /// flip_spread が有効なとき、2 頁スロットは左右を反転して [i+1, i] の並びにする。
     fn slots(&self) -> Vec<Vec<usize>> {
         let n = self.page_count();
         let mut slots = Vec::new();
@@ -531,6 +585,9 @@ impl SpreadWindow {
             if self.is_single_slot(i) {
                 slots.push(vec![i]);
                 i += 1;
+            } else if self.flip_spread && i + 1 < n {
+                slots.push(vec![i + 1, i]);
+                i += 2;
             } else {
                 let mut pair = vec![i];
                 if i + 1 < n {
@@ -771,7 +828,9 @@ impl SpreadWindow {
             ApplyScope::Visible => {
                 let slot = self.current_slot();
                 if slot.len() == 2 {
-                    format!("pp. {}–{}", slot[0] + 1, slot[1] + 1)
+                    // 表示順（左右反転時は降順）に関わらず書籍順で表示する
+                    let (a, b) = (slot[0].min(slot[1]), slot[0].max(slot[1]));
+                    format!("pp. {}–{}", a + 1, b + 1)
                 } else {
                     format!("p. {}", slot.first().map_or(1, |i| i + 1))
                 }
@@ -797,6 +856,11 @@ impl SpreadWindow {
         self.tool = tool;
         self.drag = None;
         self.freehand = None;
+        // トリミングの青枠はツールを離れたら破棄する（再選択で作り直し）
+        if tool != Tool::Crop {
+            self.crop = None;
+            self.crop_adjust = None;
+        }
         // デスキューの検出直線はツールを離れたら破棄する
         if tool != Tool::Deskew {
             self.deskew_line = None;
@@ -872,21 +936,31 @@ impl SpreadWindow {
         cx.notify();
     }
 
-    /// トリミング: アンカーページの矩形を正規化し、適用範囲の各ページへ適用する
-    fn apply_crop(&mut self, anchor: usize, x0: u32, y0: u32, x1: u32, y1: u32, cx: &mut Context<Self>) {
-        let Some(aid) = self.page_at(anchor) else { return };
+    /// トリミング: 青枠をアンカーページの正規化矩形として、適用範囲の各ページへ適用する。
+    /// 「適用」ボタンで呼ばれる。適用後は枠を破棄し、次のクリックで作り直す。
+    fn apply_crop_frame(&mut self, cx: &mut Context<Self>) {
+        let Some(c) = self.crop else {
+            self.status = Some("画像をクリックして青枠を表示してください".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(aid) = self.page_at(c.page_index) else {
+            self.status = Some("枠のページが読み込めません".to_string());
+            cx.notify();
+            return;
+        };
         let (aw, ah) = self.page_render_dims(aid);
-        let fx0 = x0.min(x1) as f32 / aw.max(1) as f32;
-        let fy0 = y0.min(y1) as f32 / ah.max(1) as f32;
-        let fx1 = x0.max(x1) as f32 / aw.max(1) as f32;
-        let fy1 = y0.max(y1) as f32 / ah.max(1) as f32;
+        let fx0 = c.x0 as f32 / aw.max(1) as f32;
+        let fy0 = c.y0 as f32 / ah.max(1) as f32;
+        let fx1 = c.x1 as f32 / aw.max(1) as f32;
+        let fy1 = c.y1 as f32 / ah.max(1) as f32;
         let mut applied = 0;
         for i in self.scope_indices() {
             let Some(id) = self.page_at(i) else { continue };
             let (w, h) = self.page_render_dims(id);
             let op = EditOp::Crop {
-                x: (fx0 * w as f32) as u32,
-                y: (fy0 * h as f32) as u32,
+                x: (fx0 * w as f32).min(w.saturating_sub(1) as f32) as u32,
+                y: (fy0 * h as f32).min(h.saturating_sub(1) as f32) as u32,
                 w: ((fx1 - fx0) * w as f32).max(1.0) as u32,
                 h: ((fy1 - fy0) * h as f32).max(1.0) as u32,
             };
@@ -897,6 +971,8 @@ impl SpreadWindow {
         if applied > 0 {
             self.status = Some(format!("{}・トリミングを適用", self.scope_label()));
         }
+        self.crop = None;
+        self.crop_adjust = None;
         self.render_dims.clear();
         cx.notify();
     }
@@ -1632,6 +1708,97 @@ impl SpreadWindow {
         out
     }
 
+    /// ウィンドウ座標 → 指定ページの画像ピクセル座標（f32）。画像外なら端にクランプ。
+    /// トリミングの枠調整で、ポインタが枠の画像から外れても追従できるようにする。
+    fn point_to_page_image(
+        &mut self,
+        p: Point<Pixels>,
+        page_index: usize,
+        window: &mut Window,
+    ) -> Option<(f32, f32)> {
+        let Some(id) = self.page_at(page_index) else { return None };
+        let (iw, ih) = self.page_render_dims(id);
+        let (px, py) = (f32::from(p.x), f32::from(p.y) - HEADER_H);
+        for (index, rect) in self.canvas_tiles(window) {
+            if index != page_index {
+                continue;
+            }
+            let fit = self.image_display_rect(rect, iw, ih, window);
+            let (fx0, fy0, fw, fh) = (
+                f32::from(fit.origin.x),
+                f32::from(fit.origin.y),
+                f32::from(fit.size.width),
+                f32::from(fit.size.height),
+            );
+            if fw <= 0.0 || fh <= 0.0 {
+                return None;
+            }
+            let fx = ((px - fx0) / fw).clamp(0.0, 1.0);
+            let fy = ((py - fy0) / fh).clamp(0.0, 1.0);
+            return Some((fx * iw as f32, fy * ih as f32));
+        }
+        None
+    }
+
+    /// トリミング: ウィンドウ座標のクリック位置が青枠のどのハンドル（四隅/四辺/内側）に
+    /// 当たるかを判定する。枠の外なら None。
+    fn crop_handle_at(&mut self, p: Point<Pixels>, window: &mut Window) -> Option<CropHandle> {
+        let crop = self.crop?;
+        let Some(id) = self.page_at(crop.page_index) else { return None };
+        let (iw, ih) = self.page_render_dims(id);
+        let (px, py) = (f32::from(p.x), f32::from(p.y) - HEADER_H);
+        for (index, rect) in self.canvas_tiles(window) {
+            if index != crop.page_index {
+                continue;
+            }
+            let fit = self.image_display_rect(rect, iw, ih, window);
+            let (fx0, fy0, fw, fh) = (
+                f32::from(fit.origin.x),
+                f32::from(fit.origin.y),
+                f32::from(fit.size.width),
+                f32::from(fit.size.height),
+            );
+            let to_x = |ix: u32| fx0 + (ix as f32 / iw.max(1) as f32) * fw;
+            let to_y = |iy: u32| fy0 + (iy as f32 / ih.max(1) as f32) * fh;
+            let (qx0, qy0, qx1, qy1) = (
+                to_x(crop.x0),
+                to_y(crop.y0),
+                to_x(crop.x1),
+                to_y(crop.y1),
+            );
+            const CORNER_R: f32 = 13.0;
+            const EDGE_R: f32 = 10.0;
+            let corners = [
+                (0usize, (qx0, qy0)),
+                (1usize, (qx1, qy0)),
+                (2usize, (qx1, qy1)),
+                (3usize, (qx0, qy1)),
+            ];
+            for (k, (cx, cy)) in corners {
+                if (px - cx).abs() <= CORNER_R && (py - cy).abs() <= CORNER_R {
+                    return Some(CropHandle::Corner(k));
+                }
+            }
+            if (py - qy0).abs() <= EDGE_R && px >= qx0 - EDGE_R && px <= qx1 + EDGE_R {
+                return Some(CropHandle::Edge(0));
+            }
+            if (px - qx1).abs() <= EDGE_R && py >= qy0 - EDGE_R && py <= qy1 + EDGE_R {
+                return Some(CropHandle::Edge(1));
+            }
+            if (py - qy1).abs() <= EDGE_R && px >= qx0 - EDGE_R && px <= qx1 + EDGE_R {
+                return Some(CropHandle::Edge(2));
+            }
+            if (px - qx0).abs() <= EDGE_R && py >= qy0 - EDGE_R && py <= qy1 + EDGE_R {
+                return Some(CropHandle::Edge(3));
+            }
+            if px > qx0 && px < qx1 && py > qy0 && py < qy1 {
+                return Some(CropHandle::Move);
+            }
+            return None;
+        }
+        None
+    }
+
     /// ウィンドウ座標 → (ページ index, 画像ピクセル x, y)。ページ外なら None。
     fn point_to_image(&mut self, p: Point<Pixels>, window: &mut Window) -> Option<(usize, u32, u32)> {
         // canvas_tiles はキャンバス相対座標（ヘッダー分を除く）
@@ -1693,12 +1860,42 @@ impl SpreadWindow {
                 }
             }
             Tool::Crop => {
-                if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                if let Some((index, ix, iy)) = self.point_to_image(ev.position, window) {
+                    let Some(id) = self.page_at(index) else { return };
+                    let (w, h) = self.page_render_dims(id);
+                    // クリックで青枠を作る・既存枠の辺/角/内側をつかむ
+                    let (frame, handle, fresh) = match self.crop.filter(|c| c.page_index == index) {
+                        Some(c) => match self.crop_handle_at(ev.position, window) {
+                            Some(h) => (c, h, false),
+                            // 枠の外側クリック: 枠を画像全体へ戻して作り直す
+                            None => {
+                                let f = CropFrame::full(index, w, h);
+                                (f, CropHandle::Move, true)
+                            }
+                        },
+                        // 初回クリック: 画像全体に青枠を表示
+                        None => {
+                            let f = CropFrame::full(index, w, h);
+                            (f, CropHandle::Move, true)
+                        }
+                    };
+                    self.crop = Some(frame);
+                    self.crop_adjust = Some(CropAdjust {
+                        handle,
+                        frame,
+                        start: (ix as f32, iy as f32),
+                    });
                     self.drag = Some(DragState {
                         page_index: index,
                         start: ev.position,
                         current: ev.position,
                     });
+                    if fresh {
+                        self.status = Some(format!(
+                            "p.{} に青枠を表示。枠の辺・角をドラッグして調整し「適用」で確定",
+                            index + 1
+                        ));
+                    }
                     cx.notify();
                 }
             }
@@ -1828,6 +2025,110 @@ impl SpreadWindow {
                 return;
             }
         }
+        // トリミング: 青枠の辺・角（または枠全体）のドラッグを枠へ反映する
+        if self.tool == Tool::Crop {
+            if let Some(adj) = self.crop_adjust {
+                let Some(id) = self.page_at(adj.frame.page_index) else {
+                    return;
+                };
+                let (pw, ph) = self.page_render_dims(id);
+                if let Some((mx, my)) =
+                    self.point_to_page_image(ev.position, adj.frame.page_index, window)
+                {
+                    let dx = mx - adj.start.0;
+                    let dy = my - adj.start.1;
+                    const MIN_CROP: i64 = 8;
+                    let (fw, fh) = (pw as i64, ph as i64);
+                    let (x0, y0, x1, y1) = (
+                        adj.frame.x0 as i64,
+                        adj.frame.y0 as i64,
+                        adj.frame.x1 as i64,
+                        adj.frame.y1 as i64,
+                    );
+                    let (mut nx0, mut ny0, mut nx1, mut ny1) = (x0, y0, x1, y1);
+                    match adj.handle {
+                        CropHandle::Corner(k) => match k {
+                            0 => {
+                                nx0 = (x0 as f32 + dx).round() as i64;
+                                ny0 = (y0 as f32 + dy).round() as i64;
+                            }
+                            1 => {
+                                nx1 = (x1 as f32 + dx).round() as i64;
+                                ny0 = (y0 as f32 + dy).round() as i64;
+                            }
+                            2 => {
+                                nx1 = (x1 as f32 + dx).round() as i64;
+                                ny1 = (y1 as f32 + dy).round() as i64;
+                            }
+                            _ => {
+                                nx0 = (x0 as f32 + dx).round() as i64;
+                                ny1 = (y1 as f32 + dy).round() as i64;
+                            }
+                        },
+                        CropHandle::Edge(k) => match k {
+                            0 => {
+                                ny0 = (y0 as f32 + dy).round() as i64;
+                            }
+                            1 => {
+                                nx1 = (x1 as f32 + dx).round() as i64;
+                            }
+                            2 => {
+                                ny1 = (y1 as f32 + dy).round() as i64;
+                            }
+                            _ => {
+                                nx0 = (x0 as f32 + dx).round() as i64;
+                            }
+                        },
+                        // 枠全体の移動（枠の幅・高さを保って画像内に収める）
+                        CropHandle::Move => {
+                            let w = x1 - x0;
+                            let h = y1 - y0;
+                            nx0 = (x0 as f32 + dx).round() as i64;
+                            nx1 = nx0 + w;
+                            ny0 = (y0 as f32 + dy).round() as i64;
+                            ny1 = ny0 + h;
+                            if nx0 < 0 {
+                                nx1 -= nx0;
+                                nx0 = 0;
+                            }
+                            if nx1 > fw {
+                                nx0 -= nx1 - fw;
+                                nx1 = fw;
+                            }
+                            if nx0 < 0 {
+                                nx0 = 0;
+                                nx1 = nx0 + w;
+                            }
+                            if ny0 < 0 {
+                                ny1 -= ny0;
+                                ny0 = 0;
+                            }
+                            if ny1 > fh {
+                                ny0 -= ny1 - fh;
+                                ny1 = fh;
+                            }
+                            if ny0 < 0 {
+                                ny0 = 0;
+                                ny1 = ny0 + h;
+                            }
+                        }
+                    }
+                    nx0 = nx0.clamp(0, nx1 - MIN_CROP);
+                    nx1 = nx1.clamp(nx0 + MIN_CROP, fw);
+                    ny0 = ny0.clamp(0, ny1 - MIN_CROP);
+                    ny1 = ny1.clamp(ny0 + MIN_CROP, fh);
+                    self.crop = Some(CropFrame {
+                        page_index: adj.frame.page_index,
+                        x0: nx0 as u32,
+                        y0: ny0 as u32,
+                        x1: nx1 as u32,
+                        y1: ny1 as u32,
+                    });
+                    cx.notify();
+                }
+                return;
+            }
+        }
         if let Some(drag) = &mut self.drag {
             drag.current = ev.position;
             cx.notify();
@@ -1846,7 +2147,7 @@ impl SpreadWindow {
         cx.notify();
     }
 
-    fn canvas_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn canvas_mouse_up(&mut self, _ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         // 地色統一（範囲モード）: 形状に応じて範囲を確定する。小さすぎる指定は無効と知らせる
         if self.tool == Tool::ColorMatch {
             if self.color_mode == ColorToolMode::Range {
@@ -1886,6 +2187,13 @@ impl SpreadWindow {
             cx.notify();
             return;
         }
+        // トリミング: ドラッグ終了 = 青枠の調整完了（削除は「適用」ボタンで行う）
+        if self.tool == Tool::Crop {
+            self.drag = None;
+            self.crop_adjust = None;
+            cx.notify();
+            return;
+        }
         // 隙間処理: ドラッグ確定で「見開きの谷側の帯」として確定する（適用は「適用」ボタン）
         if self.tool == Tool::GapFill {
             if let Some(drag) = self.drag.take() {
@@ -1902,18 +2210,7 @@ impl SpreadWindow {
             cx.notify();
             return;
         }
-        let Some(drag) = self.drag.take() else { return };
-        if self.tool != Tool::Crop {
-            return;
-        }
-        if let (Some((_, x0, y0)), Some((_, x1, y1))) = (
-            self.point_to_image(drag.start, window),
-            self.point_to_image(ev.position, window),
-        ) {
-            if x0.abs_diff(x1) >= 8 && y0.abs_diff(y1) >= 8 {
-                self.apply_crop(drag.page_index, x0, y0, x1, y1, cx);
-            }
-        }
+        let _ = self.drag.take();
         cx.notify();
     }
 
@@ -2139,6 +2436,9 @@ impl SpreadWindow {
         self.scroll_y = 0.0;
         self.drag = None;
         self.freehand = None;
+        self.crop = None;
+        self.crop_adjust = None;
+        self.flip_spread = false;
         self.base_color = None;
         self.color_poly = None;
         self.gap_bands = None;
@@ -2558,12 +2858,15 @@ impl Render for SpreadWindow {
         } else {
             let slot = self.current_slot();
             if slot.len() == 2 {
-                SharedString::from(format!("pp. {}–{} / {}", slot[0] + 1, slot[1] + 1, count))
+                // 表示順（左右反転時は降順）に関わらず書籍順で表示する
+                let (a, b) = (slot[0].min(slot[1]), slot[0].max(slot[1]));
+                SharedString::from(format!("pp. {}–{} / {}", a + 1, b + 1, count))
             } else {
                 SharedString::from(format!("p. {} / {}", slot[0] + 1, count))
             }
         };
         let mode = self.mode;
+        let flip_spread = self.flip_spread;
 
         div()
             .size_full()
@@ -2595,7 +2898,7 @@ impl Render for SpreadWindow {
                     this.handle_path_key(ev, cx);
                 }
             }))
-            .child(header(self.title.clone(), page_info, mode, cx))
+            .child(header(self.title.clone(), page_info, mode, flip_spread, cx))
             .child(
                 div()
                     .flex()
@@ -2616,9 +2919,9 @@ impl Render for SpreadWindow {
     }
 }
 
-/// 表示レイアウトの 3 択スイッチ（見開き / 全単独 / 表紙のみ単独）。
+/// 表示レイアウトの 3 択スイッチ（見開き / 全単独 / 表紙のみ単独）+ 左右反転。
 /// ヘッダーのモード表示を兼ねており、選択中はアクセント色でハイライトする。
-fn view_mode_switch(mode: ViewMode, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+fn view_mode_switch(mode: ViewMode, flip: bool, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     div()
         .flex()
         .flex_row()
@@ -2633,6 +2936,19 @@ fn view_mode_switch(mode: ViewMode, cx: &mut Context<SpreadWindow>) -> impl Into
         .child(tool_button("mode-cover-single", "表紙のみ単独", mode == ViewMode::CoverSingle, cx, |this, _ev, _w, cx| {
             this.apply_view_mode(ViewMode::CoverSingle, cx);
         }))
+        .child(div().w(px(6.0)))
+        .child(tool_button("flip-spread", "左右反転", flip, cx, |this, _ev, _w, cx| {
+            // 表示位置だけを入れ替える（本のページ順は変えない）。現在ページを保持する
+            let anchor = this.current_slot().first().copied().unwrap_or(0);
+            this.flip_spread = !this.flip_spread;
+            this.offset = this.slot_index_of(anchor);
+            this.status = Some(if this.flip_spread {
+                "表示: 見開きの左右を反転（右側に先のページ）".to_string()
+            } else {
+                "表示: 見開きの左右反転を解除".to_string()
+            });
+            cx.notify();
+        }))
 }
 
 /// 上バー: タイトル | ページ情報・表示レイアウト（+ 開く / 保存）
@@ -2640,6 +2956,7 @@ fn header(
     title: SharedString,
     page_info: SharedString,
     mode: ViewMode,
+    flip_spread: bool,
     cx: &mut Context<SpreadWindow>,
 ) -> impl IntoElement {
     div()
@@ -2668,7 +2985,7 @@ fn header(
                 .items_center()
                 .gap_3()
                 .child(div().text_sm().text_color(rgb(ACCENT)).child(page_info))
-                .child(view_mode_switch(mode, cx))
+                .child(view_mode_switch(mode, flip_spread, cx))
                 .child(div().w(px(6.0)))
                 .child(tool_button(
                     "open-btn",
@@ -2730,8 +3047,7 @@ fn canvas(
     for (index, rect) in &tiles {
         let Some(id) = this.page_at(*index) else { continue };
         let Some(image) = this.page_image(id) else { continue };
-        let selected = this.selected == Some(*index);
-        row = row.child(page_tile(*index, rect.clone(), image, selected));
+        row = row.child(page_tile(*index, rect.clone(), image));
     }
 
     // 隙間処理: ドラッグ中は半透明矩形、確定後は緑の閉じた輪郭（ページごとの帯）で表示する
@@ -2916,11 +3232,91 @@ fn canvas(
         }
     }
 
-    // トリミング中の範囲表示（キャンバス座標系）
-    if this.tool == Tool::Crop {
-        if let Some(drag) = &this.drag {
-            row = row.child(crop_overlay(drag));
+    // トリミング: 青枠（画像全体から始まり、辺・角をドラッグで調整。「適用」で確定）。
+    // 枠外は暗幕で覆い、四隅にハンドルを表示する。
+    if this.tool == Tool::Crop
+        && let Some(crop) = this.crop
+        && let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == crop.page_index)
+        && let Some(id) = this.page_at(crop.page_index)
+    {
+        let (iw, ih) = this.page_render_dims(id);
+        let fit = this.image_display_rect(*rect, iw, ih, window);
+        let (fx0, fy0, fw, fh) = (
+            f32::from(fit.origin.x),
+            f32::from(fit.origin.y),
+            f32::from(fit.size.width),
+            f32::from(fit.size.height),
+        );
+        let to_x = |ix: u32| fx0 + (ix as f32 / iw.max(1) as f32) * fw;
+        let to_y = |iy: u32| fy0 + (iy as f32 / ih.max(1) as f32) * fh;
+        let (px0, py0, px1, py1) = (
+            to_x(crop.x0),
+            to_y(crop.y0),
+            to_x(crop.x1),
+            to_y(crop.y1),
+        );
+        let mut overlay = div()
+            // 枠外の暗幕（上・下・左・右）
+            .child(
+                div()
+                    .absolute()
+                    .left(px(fx0))
+                    .top(px(fy0))
+                    .w(px(fw))
+                    .h(px((py0 - fy0).max(0.0)))
+                    .bg(rgba(0x00000055)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(fx0))
+                    .top(px(py1))
+                    .w(px(fw))
+                    .h(px((fy0 + fh - py1).max(0.0)))
+                    .bg(rgba(0x00000055)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(fx0))
+                    .top(px(py0))
+                    .w(px((px0 - fx0).max(0.0)))
+                    .h(px((py1 - py0).max(0.0)))
+                    .bg(rgba(0x00000055)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(px1))
+                    .top(px(py0))
+                    .w(px((fx0 + fw - px1).max(0.0)))
+                    .h(px((py1 - py0).max(0.0)))
+                    .bg(rgba(0x00000055)),
+            )
+            // 枠線（青）
+            .child(
+                div()
+                    .absolute()
+                    .left(px(px0))
+                    .top(px(py0))
+                    .w(px((px1 - px0).max(1.0)))
+                    .h(px((py1 - py0).max(1.0)))
+                    .border_2()
+                    .border_color(rgb(ACCENT)),
+            );
+        // 四隅のハンドル（判定領域 CORNER_R=±13px に対応して大きく描く）
+        for (hx, hy) in [(px0, py0), (px1, py0), (px1, py1), (px0, py1)] {
+            overlay = overlay.child(
+                div()
+                    .absolute()
+                    .left(px(hx - 7.0))
+                    .top(px(hy - 7.0))
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .bg(rgb(ACCENT)),
+            );
         }
+        row = row.child(overlay);
     }
 
     // スクロールバー（コンテンツがキャンバスより大きいときだけ表示）。
@@ -3065,16 +3461,15 @@ fn push_interpolated(out: &mut Vec<(f32, f32)>, from: (f32, f32), to: (f32, f32)
 }
 
 /// 1 ページ分のタイル。矩形は canvas_tiles が算出した内容サイズ（共通スケール × ピクセル寸法）
-/// の通りに絶対配置し、画像はタイル全体に描画する。selected のときアクセント色の枠を重ねる。
+/// の通りに絶対配置し、画像はタイル全体に描画する。
 fn page_tile(
     page_index: usize,
     rect: Bounds<Pixels>,
     image: Arc<RenderImage>,
-    selected: bool,
 ) -> impl IntoElement {
     let w = f32::from(rect.size.width);
     let h = f32::from(rect.size.height);
-    let mut tile = div()
+    let tile = div()
         .absolute()
         .left(px(f32::from(rect.origin.x)))
         .top(px(f32::from(rect.origin.y)))
@@ -3094,18 +3489,6 @@ fn page_tile(
                 .text_color(rgb(0xffffff))
                 .child(format!("{}", page_index + 1)),
         );
-    if selected {
-        tile = tile.child(
-            div()
-                .absolute()
-                .left(px(0.0))
-                .top(px(0.0))
-                .right(px(0.0))
-                .bottom(px(0.0))
-                .border_2()
-                .border_color(rgb(ACCENT)),
-        );
-    }
     tile
 }
 
@@ -3654,7 +4037,17 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 div()
                     .text_xs()
                     .text_color(rgb(FG_DIM))
-                    .child("ページ上をドラッグして範囲指定（リリースで適用）"),
+                    .child("画像をクリック → 青枠の辺・角をドラッグで調整")
+                    .child(tool_button(
+                        "crop-apply",
+                        "適用",
+                        this.crop.is_some(),
+                        cx,
+                        |this, _ev, _w, cx| {
+                            this.apply_crop_frame(cx);
+                            cx.notify();
+                        },
+                    )),
             );
         }
         Tool::Resize => {
@@ -3673,7 +4066,38 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 .child(stepper("rz-h-p10", "+10", ParamNudge::ResizeH(10), cx))
                 .child(stepper("rz-h-p100", "+100", ParamNudge::ResizeH(100), cx))
                 .child(div().w(px(8.0)))
-                .child(div().text_xs().text_color(rgb(FG_DIM)).child("px"));
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("px"))
+                .child(div().w(px(12.0)))
+                .child(tool_button(
+                    "rz-basis",
+                    "基準ページに揃える",
+                    false,
+                    cx,
+                    |this, _ev, _w, cx| {
+                        let count = this.page_count();
+                        if count == 0 {
+                            this.status = Some("ページがありません".to_string());
+                            cx.notify();
+                            return;
+                        }
+                        // 基準ページ（「このページを基準」で選んだページ。未指定なら縦最大）
+                        let basis = this
+                            .fit_basis
+                            .map(|b| b.min(count - 1))
+                            .unwrap_or_else(|| this.tallest_page_index());
+                        let Some(id) = this.page_at(basis) else { return };
+                        let (w, h) = this.page_render_dims(id);
+                        this.params.resize_w = w;
+                        this.params.resize_h = h;
+                        this.status = Some(format!(
+                            "リサイズを基準ページ p.{} のサイズ（{}×{}）に設定",
+                            basis + 1,
+                            w,
+                            h
+                        ));
+                        cx.notify();
+                    },
+                ));
         }
         Tool::ColorMatch => {
             // モードを明示的に切り替える（基点色/除外色の誤サンプル防止）
