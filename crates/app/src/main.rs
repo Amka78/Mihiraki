@@ -19,11 +19,11 @@ use gpui::{
 };
 use model::book::{Book, PageId};
 use model::export::{
-    ExportError, ExportFormat, ExportImageFormat, ExportOptions, FreezeResult, compute_freeze,
-    export_book_snapshot,
+    ExportError, ExportFormat, ExportImageFormat, ExportOptions, FreezeResult,
+    compute_align_shifts, compute_freeze, export_book_snapshot,
 };
 use model::load::{load_book_from, load_book_from_args};
-use model::deskew::{estimate_line_angle, straighten_degrees};
+use model::deskew::{estimate_horiz_line_y, estimate_line_angle, straighten_degrees};
 use model::ops::{EditOp, GapFillDir};
 use model::project::{ViewState, is_project_file, load_project, save_project};
 use model::watermark::{WatermarkTemplate, estimate_template, mask_preview};
@@ -70,6 +70,8 @@ enum Tool {
     /// ツールバーで選択中のツールをもう一度押すとここへ戻る
     None,
     Deskew,
+    /// 縦位置整列: 基準ページの水平線の縦位置を検出し、他ページをそれに揃えて上下シフト
+    Align,
     Crop,
     Level,
     Denoise,
@@ -90,6 +92,7 @@ impl Tool {
         match self {
             Tool::None => "選択",
             Tool::Deskew => "デスキュー",
+            Tool::Align => "縦整列",
             Tool::Crop => "トリミング",
             Tool::Level => "レベル",
             Tool::Denoise => "ノイズ",
@@ -112,6 +115,7 @@ impl Tool {
         match self {
             Tool::None => "tool-none",
             Tool::Deskew => "tool-deskew",
+            Tool::Align => "tool-align",
             Tool::Crop => "tool-crop",
             Tool::Level => "tool-level",
             Tool::Denoise => "tool-denoise",
@@ -218,6 +222,17 @@ struct DeskewLine {
     x1: f32,
     y1: f32,
     angle: f32,
+}
+
+/// 縦位置整列: 基準ページで検出した基準線（正規化矩形 + 画像高さで正規化した縦位置 0..1）
+#[derive(Clone)]
+struct AlignRef {
+    page: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    y: f32,
 }
 
 /// 隙間処理: 確定済みの帯の一覧（1 ドラッグで左ページの右帯・右ページの左帯など複数になる）
@@ -449,6 +464,10 @@ struct SpreadWindow {
     deskew_mode: DeskewMode,
     /// デスキュー: 直線指定で検出した直線（表示用）
     deskew_line: Option<DeskewLine>,
+    /// 縦位置整列: 基準線（基準ページでドラッグして検出。別の本の読み込み・ページ挿入でクリア）
+    align_ref: Option<AlignRef>,
+    /// 縦位置整列: 一括適用のバックグラウンド直線検出ジョブ（進捗カウンタ）
+    align_detect: Option<Arc<Mutex<ExportProgress>>>,
     /// クリックで選択中のページ index（単独表示・基準ページの切替対象）
     selected: Option<usize>,
     /// 画像の表示方法
@@ -585,6 +604,8 @@ impl SpreadWindow {
             gap_bands: None,
             deskew_mode: DeskewMode::Manual,
             deskew_line: None,
+            align_ref: None,
+            align_detect: None,
             selected: None,
             fit_mode: ImageFitMode::FitWindow,
             fit_basis: None,
@@ -942,6 +963,7 @@ impl SpreadWindow {
     /// 画面の操作を遮断し、ツールバーとスクリムに ⏳ ビジー表示を出す。
     fn is_processing(&self) -> bool {
         self.batch.is_some()
+            || self.align_detect.is_some()
             || matches!(self.freeze_state, FreezeState::Running(_))
             || matches!(self.export_outcome, ExportOutcome::Running(_))
     }
@@ -951,6 +973,10 @@ impl SpreadWindow {
         if let Some(job) = &self.batch {
             let total = job.ops.len();
             return Some((format!("{}を適用", job.label), job.applied, total));
+        }
+        if let Some(p) = &self.align_detect {
+            let p = p.lock().unwrap();
+            return Some(("縦整列（直線検出）".to_string(), p.done, p.total));
         }
         if let FreezeState::Running(p) = &self.freeze_state {
             let p = p.lock().unwrap();
@@ -1011,6 +1037,7 @@ impl SpreadWindow {
             Tool::Deskew | Tool::Level | Tool::Denoise | Tool::Resize => {
                 self.apply_param_checked(cx);
             }
+            Tool::Align => self.apply_align_checked(cx),
             Tool::Crop => self.apply_crop_checked(cx),
             Tool::GapFill => self.apply_gap_checked(cx),
             Tool::ColorMatch => self.apply_color_checked(cx),
@@ -1445,6 +1472,172 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 );
             }
         }
+    }
+
+    /// 縦位置整列: ドラッグ矩形をアンカーページの正規化座標へ変換し、範囲内の水平線の
+    /// 縦位置を検出して基準線にする。検出した線は緑の水平ガイドで表示する。
+    fn finalize_align_ref(&mut self, drag: DragState, window: &mut Window) {
+        let Some(id) = self.page_at(drag.page_index) else { return };
+        // アンカーページのタイル矩形（描画と同一の計算）。先に取っておく（render 借用と分離）
+        let mut hit = None;
+        for (index, r) in self.canvas_tiles(window) {
+            if index == drag.page_index {
+                hit = Some(r);
+                break;
+            }
+        }
+        let Some(rect) = hit else { return };
+        let (rx, ry) = (f32::from(rect.origin.x), f32::from(rect.origin.y));
+        let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height));
+        if rw <= 0.0 || rh <= 0.0 {
+            return;
+        }
+        let (dx0, dy0) = (f32::from(drag.start.x), f32::from(drag.start.y) - HEADER_H);
+        let (dx1, dy1) = (f32::from(drag.current.x), f32::from(drag.current.y) - HEADER_H);
+        let fx0 = ((dx0.min(dx1) - rx) / rw).clamp(0.0, 1.0);
+        let fy0 = ((dy0.min(dy1) - ry) / rh).clamp(0.0, 1.0);
+        let fx1 = ((dx0.max(dx1) - rx) / rw).clamp(0.0, 1.0);
+        let fy1 = ((dy0.max(dy1) - ry) / rh).clamp(0.0, 1.0);
+        let Some(img) = self.book.render_page(id) else { return };
+        if img.width() < 2 || img.height() < 2 {
+            return;
+        }
+        match estimate_horiz_line_y(img, fx0, fy0, fx1, fy1) {
+            Some(y) => {
+                self.align_ref = Some(AlignRef {
+                    page: drag.page_index,
+                    x0: fx0,
+                    y0: fy0,
+                    x1: fx1,
+                    y1: fy1,
+                    y,
+                });
+                self.status = Some(format!(
+                    "基準線を検出: p.{} y={:.1}%。「適用」で対象ページをこの高さに揃える",
+                    drag.page_index + 1,
+                    y * 100.0
+                ));
+            }
+            None => {
+                self.status = Some(
+                    "水平線を検出できませんでした。文字行・罫線を含む範囲をもう一度ドラッグしてください"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    /// 縦位置整列: 対象ページごとに同じ正規化範囲の水平線を検出し、基準線との差から
+    /// AlignShift op を組み立てる。(ops, 直線が検出できなかったページ数) を返す。
+    /// すでに揃っているページ（シフト 0.5px 未満）は ops に含めない。
+    /// 表示中ページの同期検出用（一括適用は compute_align_shifts をバックグラウンドで使う）。
+    fn build_align_ops(&mut self, indices: &[usize]) -> (Vec<(PageId, EditOp)>, usize) {
+        let Some(r) = self.align_ref.clone() else {
+            return (Vec::new(), 0);
+        };
+        let mut ops = Vec::new();
+        let mut undetected = 0;
+        for &i in indices {
+            let Some(id) = self.page_at(i) else { continue };
+            let Some(img) = self.book.render_page(id) else {
+                undetected += 1;
+                continue;
+            };
+            match estimate_horiz_line_y(img, r.x0, r.y0, r.x1, r.y1) {
+                Some(y) => {
+                    let dy = r.y - y;
+                    if (dy * img.height() as f32).abs() >= 0.5 {
+                        ops.push((id, EditOp::AlignShift { dy }));
+                    }
+                }
+                None => undetected += 1,
+            }
+        }
+        (ops, undetected)
+    }
+
+    /// 縦位置整列「適用」: 適用範囲（表示中/左/右）のページを基準線の高さに揃える。
+    fn apply_align(&mut self, cx: &mut Context<Self>) {
+        if self.align_ref.is_none() {
+            self.status = Some(
+                "基準ページでドラッグして基準線（文字行・罫線）を指定してください".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let indices = self.scope_indices();
+        let (ops, undetected) = self.build_align_ops(&indices);
+        if ops.is_empty() {
+            self.status = Some(if undetected > 0 {
+                format!("整列できるページがありません（{undetected} ページで直線が検出できませんでした）")
+            } else {
+                "対象ページはすでに基準線に揃っています".to_string()
+            });
+            cx.notify();
+            return;
+        }
+        let n = ops.len();
+        let mut done_message = format!("{}・縦整列 {n} ページを適用", self.scope_label());
+        if undetected > 0 {
+            done_message.push_str(&format!("（{undetected} ページは直線が検出できずスキップ）"));
+        }
+        self.start_batch(cx, "縦整列", ops, done_message);
+    }
+
+    /// 一括適用: チェック ON ページを基準線の高さに揃える。直線検出には各ページの
+    /// レンダリングが必要なため、スナップショットを取ってバックグラウンドで計算し
+    /// （凍結と同じ方式）、完了後に組み立てた ops をメインスレッドでチャンク適用する。
+    fn apply_align_checked(&mut self, cx: &mut Context<Self>) {
+        if self.align_detect.is_some() || self.batch.is_some() {
+            return;
+        }
+        let Some(r) = self.align_ref.clone() else {
+            self.status = Some(
+                "基準ページでドラッグして基準線（文字行・罫線）を指定してください".to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let targets = self.checked_indices();
+        if targets.is_empty() {
+            self.status = Some("チェックしたページがありません（右のページ一覧でチェックしてください）".to_string());
+            cx.notify();
+            return;
+        }
+        // 軽量スナップショット（元バイト列 + 履歴）+ 適用時の編集検出用 revision を取る
+        let snapshot = self.book.export_snapshot();
+        let revisions: Vec<u64> = self.book.pages().iter().map(|p| p.revision()).collect();
+        let progress = Arc::new(Mutex::new(ExportProgress {
+            done: 0,
+            total: targets.len(),
+        }));
+        self.align_detect = Some(progress.clone());
+        cx.notify();
+
+        let (done_tx, done_rx) = mpsc::channel::<Vec<(usize, f32)>>();
+        let progress2 = progress.clone();
+        let targets2 = targets.clone();
+        let rect = (r.x0, r.y0, r.x1, r.y1);
+        let ref_y = r.y;
+        cx.background_executor()
+            .spawn(async move {
+                let shifts = compute_align_shifts(
+                    &snapshot,
+                    &targets2,
+                    rect,
+                    ref_y,
+                    &mut |done, total| {
+                        *progress2.lock().unwrap() = ExportProgress { done, total };
+                    },
+                );
+                let _ = done_tx.send(shifts);
+            })
+            .detach();
+        let this = cx.entity().downgrade();
+        App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
+            poll_align_detect(this, cx, revisions, targets, progress, done_rx).await
+        })
+        .detach();
     }
 
     /// スポット除去: クリック位置を正規化し、**クリックしたページのみ**へ適用する
@@ -2229,6 +2422,19 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     }
                 }
             }
+            // 縦位置整列: ドラッグで基準線の範囲を指定する（範囲内の水平線の縦位置を検出）
+            Tool::Align => {
+                if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                    // 新しい範囲を描き直すため、検出済みの基準線を一旦消す
+                    self.align_ref = None;
+                    self.drag = Some(DragState {
+                        page_index: index,
+                        start: ev.position,
+                        current: ev.position,
+                    });
+                    cx.notify();
+                }
+            }
             Tool::Crop => {
                 // 画像内クリックでページを決める。画像の外でも、既存枠の辺/角の反応領域内
                 // （±10px/±13px、枠の上側・角の外側半分は画像の外に出る）ならその枠の
@@ -2609,6 +2815,14 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         }
+        // 縦位置整列: ドラッグ確定で範囲内の水平線（基準線）の縦位置を検出する
+        if self.tool == Tool::Align {
+            if let Some(drag) = self.drag.take() {
+                self.finalize_align_ref(drag, window);
+            }
+            cx.notify();
+            return;
+        }
         // デスキュー: 直線指定モードのドラッグ確定で範囲内の直線を検出する
         if self.tool == Tool::Deskew && self.deskew_mode == DeskewMode::LineRect {
             if let Some(drag) = self.drag.take() {
@@ -2683,6 +2897,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.color_poly = None;
         self.spot_applied = None;
         self.watermark_crops.clear();
+        self.align_ref = None;
         self.drag = None;
 
         // 挿入ページを表示する（offset はスロット基準なので再正規化）
@@ -2917,6 +3132,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.gap_bands = None;
         self.deskew_mode = DeskewMode::Manual;
         self.deskew_line = None;
+        self.align_ref = None;
+        self.align_detect = None;
         self.color_mode = ColorToolMode::BaseColor;
         self.range_shape = RangeShape::Freehand;
         self.exclude_colors.clear();
@@ -3323,6 +3540,93 @@ async fn poll_freeze_apply(
     }
 }
 
+/// 縦位置整列の直線検出の完了待ちと適用（apply_align_checked の続き）。
+/// 検出結果から ops を組み立ててチャンク適用する。スナップショット取得後に編集された
+/// ページ（revision 不一致）は上書きを避けてスキップする。
+async fn poll_align_detect(
+    this: gpui::WeakEntity<SpreadWindow>,
+    cx: &mut gpui::AsyncApp,
+    revisions: Vec<u64>,
+    targets: Vec<usize>,
+    progress: Arc<Mutex<ExportProgress>>,
+    done_rx: mpsc::Receiver<Vec<(usize, f32)>>,
+) {
+    let mut last_seen = (0usize, 0usize);
+    loop {
+        match done_rx.try_recv() {
+            Ok(shifts) => {
+                let _ = this.update(&mut *cx, |this, cx| {
+                    this.align_detect = None;
+                    let mut ops = Vec::new();
+                    let mut edited = 0;
+                    for (index, dy) in &shifts {
+                        let Some(&page_rev) = revisions.get(*index) else { continue };
+                        let Some(id) = this.page_at(*index) else { continue };
+                        if this.book.pages().get(*index).map(|p| p.revision()) != Some(page_rev) {
+                            edited += 1;
+                            continue;
+                        }
+                        ops.push((id, EditOp::AlignShift { dy: *dy }));
+                    }
+                    // 検出できなかった・すでに揃っているページ（検出ジョブの結果に含まれない）
+                    let undetected = targets.len().saturating_sub(shifts.len());
+                    if ops.is_empty() {
+                        this.status = Some(if undetected > 0 {
+                            format!(
+                                "整列できるページがありません（{undetected} ページは直線が検出できないかすでに揃っています）"
+                            )
+                        } else {
+                            "チェックしたページはすでに基準線に揃っています".to_string()
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    let n = ops.len();
+                    let mut done_message = format!("チェック {n} ページ・縦整列を適用");
+                    if undetected > 0 {
+                        done_message.push_str(&format!(
+                            "（{undetected} ページは直線が検出できないかすでに揃っておりスキップ）"
+                        ));
+                    }
+                    if edited > 0 {
+                        done_message.push_str(&format!("（{edited} ページは編集されたためスキップ）"));
+                    }
+                    this.start_batch(cx, "縦整列", ops, done_message);
+                });
+                break;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                let _ = this.update(&mut *cx, |this, cx| {
+                    this.align_detect = None;
+                    cx.notify();
+                });
+                break;
+            }
+        }
+        let current = {
+            let p = progress.lock().unwrap();
+            (p.done, p.total)
+        };
+        if current != last_seen {
+            last_seen = current;
+            if this
+                .update(&mut *cx, |this, cx| {
+                    if this.align_detect.is_some() {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+    }
+}
+
 /// 一括適用の進行ループ（start_batch の続き）。
 /// 1 チャンク = BATCH_CHUNK ページ分の履歴追記（軽量）。フレームごとに差分再合成と
 /// 進捗描画が走るため UI は固まらず、実行中はビジー表示 + 画面ロックが続く。
@@ -3667,6 +3971,24 @@ fn canvas(
                 let pts = vec![
                     (rx + (cx_ - half * t.cos()) * rw, ry + (cy_ - half * t.sin()) * rh),
                     (rx + (cx_ + half * t.cos()) * rw, ry + (cy_ + half * t.sin()) * rh),
+                ];
+                row = row.child(poly_vertex_dots(&pts, COLOR_OK, 4.0, false));
+            }
+        }
+    }
+
+    // 縦位置整列: ドラッグ中は半透明矩形、検出後は基準線の縦位置に緑の水平ガイドを描画する
+    if this.tool == Tool::Align {
+        if let Some(drag) = &this.drag {
+            row = row.child(crop_overlay(drag));
+        }
+        if let Some(r) = &this.align_ref {
+            if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == r.page) {
+                let (rx, ry) = (f32::from(rect.origin.x), f32::from(rect.origin.y));
+                let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height));
+                let pts = vec![
+                    (rx + r.x0 * rw, ry + r.y * rh),
+                    (rx + r.x1 * rw, ry + r.y * rh),
                 ];
                 row = row.child(poly_vertex_dots(&pts, COLOR_OK, 4.0, false));
             }
@@ -4492,6 +4814,7 @@ fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
     let mut group = div().flex().flex_row().items_center().gap_1();
     for tool in [
         Tool::Deskew,
+        Tool::Align,
         Tool::Crop,
         Tool::Level,
         Tool::Denoise,
@@ -5124,20 +5447,41 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     cx.notify();
                 }));
         }
+        Tool::Align => {
+            row = row
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("基準線"))
+                .child(match &this.align_ref {
+                    Some(r) => div()
+                        .text_xs()
+                        .text_color(rgb(0x3fb950))
+                        .child(format!("p.{} y={:.1}%", r.page + 1, r.y * 100.0))
+                        .into_any_element(),
+                    None => div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("未設定（ページをドラッグして文字行・罫線を指定）")
+                        .into_any_element(),
+                })
+                .child(div().w(px(10.0)))
+                .child(tool_button("al-clear", "クリア", false, cx, |this, _ev, _w, cx| {
+                    this.align_ref = None;
+                    cx.notify();
+                }));
+        }
         Tool::None => {}
     }
 
     let apply_label = "適用";
     if matches!(
         this.tool,
-        Tool::Deskew | Tool::Level | Tool::Denoise | Tool::Resize | Tool::ColorMatch
+        Tool::Deskew | Tool::Align | Tool::Level | Tool::Denoise | Tool::Resize | Tool::ColorMatch
     ) {
         row = row.child(
             tool_button("apply", busy_label(this, apply_label), true, cx, |this, _ev, _w, cx| {
-                if this.tool == Tool::ColorMatch {
-                    this.apply_color_match(cx);
-                } else {
-                    this.apply_param_tool(cx);
+                match this.tool {
+                    Tool::ColorMatch => this.apply_color_match(cx),
+                    Tool::Align => this.apply_align(cx),
+                    _ => this.apply_param_tool(cx),
                 }
             }),
         );
