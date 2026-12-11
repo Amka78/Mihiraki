@@ -33,6 +33,19 @@ pub enum EditOp {
         #[serde(default)]
         exclude: Vec<[u8; 3]>,
     },
+    /// 透かし除去: 正規化矩形 (x, y, w, h) 内の透かし（α グリッド、行優先・u8）
+    /// を、マスク外からオニオンピール拡散で埋める。strength はブレンド係数 0..1。
+    /// 透かしが写っていないページ（矩形の紙地からの偏差が小さいページ）は no-op。
+    WatermarkRemove {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        grid_w: u32,
+        grid_h: u32,
+        alpha: Vec<u8>,
+        strength: f32,
+    },
 }
 
 /// 除外色とみなす色差のしきい値（各 RGB チャンネルの差の最大値がこの値以内）。
@@ -52,6 +65,9 @@ impl EditOp {
             EditOp::SpotRemove { .. } => "スポット除去".to_string(),
             EditOp::Resize { width, height } => format!("リサイズ {}×{}", width, height),
             EditOp::PullToBase { strength, .. } => format!("地色統一 {:.0}%", strength * 100.0),
+            EditOp::WatermarkRemove { strength, .. } => {
+                format!("透かし除去 {:.0}%", strength * 100.0)
+            }
         }
     }
 
@@ -109,6 +125,11 @@ impl EditOp {
             }
             EditOp::PullToBase { base, poly, strength, exclude } => {
                 apply_pull_to_base(img, *base, poly, *strength, exclude);
+            }
+            EditOp::WatermarkRemove { x, y, w, h, grid_w, grid_h, alpha, strength } => {
+                crate::watermark::apply_watermark_remove(
+                    img, *x, *y, *w, *h, *grid_w, *grid_h, alpha, *strength,
+                );
             }
         }
     }
