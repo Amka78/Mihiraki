@@ -46,6 +46,24 @@ pub enum EditOp {
         alpha: Vec<u8>,
         strength: f32,
     },
+    /// 隙間埋め: 正規化矩形 (x0, y0)-(x1, y1) の帯を、dir 側の端まわりの色で行ごとに塗りつぶす。
+    /// 見開きの谷側の余白（画像内の余白 + タイル間の帯）をページ内容側の端の色で埋め、
+    /// 2 ページをつながって見せる。色は適用時にそのページの端列から取る（op は矩形と向きだけを持つ）。
+    GapFill {
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        dir: GapFillDir,
+    },
+}
+
+/// 隙間埋めの塗る向き。FillRight = 帯の左端（内容側）の色を右方向へ複製、
+/// FillLeft = 帯の右端（内容側）の色を左方向へ複製。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GapFillDir {
+    FillRight,
+    FillLeft,
 }
 
 /// 除外色とみなす色差のしきい値（各 RGB チャンネルの差の最大値がこの値以内）。
@@ -68,6 +86,7 @@ impl EditOp {
             EditOp::WatermarkRemove { strength, .. } => {
                 format!("透かし除去 {:.0}%", strength * 100.0)
             }
+            EditOp::GapFill { .. } => "隙間埋め".to_string(),
         }
     }
 
@@ -130,6 +149,9 @@ impl EditOp {
                 crate::watermark::apply_watermark_remove(
                     img, *x, *y, *w, *h, *grid_w, *grid_h, alpha, *strength,
                 );
+            }
+            EditOp::GapFill { x0, y0, x1, y1, dir } => {
+                apply_gap_fill(img, *x0, *y0, *x1, *y1, *dir);
             }
         }
     }
@@ -348,6 +370,53 @@ fn apply_spot_remove(img: &mut DynamicImage, x: u32, y: u32, radius: u32) {
         }
     }
     *img = DynamicImage::ImageRgb8(rgb);
+}
+
+/// 隙間埋め: 正規化矩形 (x0, y0)-(x1, y1) の帯を、dir 側の端列の色で行ごとに塗りつぶす。
+/// FillRight = 帯の左端（内容側）の列の色を右方向へ複製、FillLeft = 帯の右端の列の色を左方向へ複製。
+/// 色はサンプル列全体を先に取り出し、各サンプルの ±2 行の中央値を取る（端のインク等のノイズ対策）。
+/// 帯が 1px 未満（正規化座標の丸めで潰れた）・ページ外は no-op。帯の外には影響しない。
+fn apply_gap_fill(img: &mut DynamicImage, x0: f32, y0: f32, x1: f32, y1: f32, dir: GapFillDir) {
+    let (w, h) = (img.width(), img.height());
+    if w < 2 || h == 0 {
+        return;
+    }
+    let fx0 = (x0 * w as f32).clamp(0.0, (w - 1) as f32).round() as u32;
+    let fx1 = (x1 * w as f32).clamp(0.0, (w - 1) as f32).round() as u32;
+    let fy0 = (y0 * h as f32).clamp(0.0, (h - 1) as f32).round() as u32;
+    let fy1 = (y1 * h as f32).clamp(0.0, (h - 1) as f32).round() as u32;
+    if fx0 >= fx1 || fy0 >= fy1 {
+        return;
+    }
+    // サンプル列 = 帯の内容側の外 1 列（塗りつぶしの影響を受けない）
+    let src_x = match dir {
+        GapFillDir::FillRight => fx0.saturating_sub(1),
+        GapFillDir::FillLeft => (fx1 + 1).min(w - 1),
+    };
+    let mut rgba = img.to_rgba8();
+    // サンプル列を先に取り出しておく（行の塗り順に依存しない）
+    let col: Vec<[u8; 4]> = (0..h).map(|y| rgba.get_pixel(src_x, y).0).collect();
+    let median5 = |mut v: [u8; 5]| {
+        v.sort_unstable();
+        v[2]
+    };
+    for y in fy0..=fy1 {
+        let mut cs = [[0u8; 5], [0u8; 5], [0u8; 5]];
+        for (k, dy) in (-2i64..=2).enumerate() {
+            let yy = (y as i64 + dy).clamp(0, h as i64 - 1) as usize;
+            cs[0][k] = col[yy][0];
+            cs[1][k] = col[yy][1];
+            cs[2][k] = col[yy][2];
+        }
+        let fill = [median5(cs[0]), median5(cs[1]), median5(cs[2])];
+        for x in fx0..=fx1 {
+            let p = rgba.get_pixel_mut(x, y);
+            p[0] = fill[0];
+            p[1] = fill[1];
+            p[2] = fill[2];
+        }
+    }
+    *img = DynamicImage::ImageRgba8(rgba);
 }
 
 #[cfg(test)]
@@ -645,5 +714,173 @@ mod tests {
         assert_eq!((img.width(), img.height()), (3, 2));
         EditOp::Resize { width: 10, height: 0 }.apply(&mut img);
         assert_eq!((img.width(), img.height()), (3, 2));
+    }
+
+    #[test]
+    fn gap_fill_copies_band_from_left_edge() {
+        // 左半分（内容側）が紙色 A、右帯が別色 B。帯 (0.5, 0)-(1, 1) を FillRight で埋める。
+        let a = [200, 190, 180];
+        let b = [40, 40, 40];
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_fn(8, 4, |x, _| {
+            if x < 4 {
+                Rgb(a)
+            } else {
+                Rgb(b)
+            }
+        }));
+        EditOp::GapFill {
+            x0: 0.5,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 1.0,
+            dir: GapFillDir::FillRight,
+        }
+        .apply(&mut img);
+        let rgb = img.to_rgb8();
+        // 右帯（列 4..8）がすべて紙色 A に、内容側（列 0..4）は不変
+        for x in 4..8 {
+            for y in 0..4 {
+                assert_eq!(rgb.get_pixel(x, y), &Rgb(a), "band x={x}");
+            }
+        }
+        for y in 0..4 {
+            assert_eq!(rgb.get_pixel(0, y), &Rgb(a), "content x=0");
+            assert_eq!(rgb.get_pixel(3, y), &Rgb(a), "content x=3");
+        }
+    }
+
+    #[test]
+    fn gap_fill_copies_band_from_right_edge() {
+        // 右半分（内容側）が紙色 A、左帯が別色 B。帯 (0, 0)-(0.5, 1) を FillLeft で埋める。
+        let a = [210, 180, 160];
+        let b = [50, 60, 70];
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_fn(8, 4, |x, _| {
+            if x >= 4 {
+                Rgb(a)
+            } else {
+                Rgb(b)
+            }
+        }));
+        EditOp::GapFill {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 0.5,
+            y1: 1.0,
+            dir: GapFillDir::FillLeft,
+        }
+        .apply(&mut img);
+        let rgb = img.to_rgb8();
+        // 左帯（列 0..=4）がすべて紙色 A に、内容側（列 5..8）は不変
+        for x in 0..=4 {
+            for y in 0..4 {
+                assert_eq!(rgb.get_pixel(x, y), &Rgb(a), "band x={x}");
+            }
+        }
+        for y in 0..4 {
+            assert_eq!(rgb.get_pixel(7, y), &Rgb(a), "content x=7");
+        }
+    }
+
+    #[test]
+    fn gap_fill_partial_height_only() {
+        // 高さ 4 の画像で帯の y 範囲 0.25..0.75 → 行 1..=3 だけ塗られる
+        let a = [200, 190, 180];
+        let b = [40, 40, 40];
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_fn(8, 4, |x, _| {
+            if x < 4 {
+                Rgb(a)
+            } else {
+                Rgb(b)
+            }
+        }));
+        EditOp::GapFill {
+            x0: 0.5,
+            y0: 0.25,
+            x1: 1.0,
+            y1: 0.75,
+            dir: GapFillDir::FillRight,
+        }
+        .apply(&mut img);
+        let rgb = img.to_rgb8();
+        // 行 1..=3 は紙色 A に。行 0（y 0.25 より上）は元のまま B
+        for y in 1..4 {
+            for x in 4..8 {
+                assert_eq!(rgb.get_pixel(x, y), &Rgb(a), "row {y} band");
+            }
+        }
+        for x in 4..8 {
+            assert_eq!(rgb.get_pixel(x, 0), &Rgb(b), "row 0 untouched");
+        }
+    }
+
+    #[test]
+    fn gap_fill_median_ignores_single_ink_row() {
+        // サンプル列の 1 行だけインク（黒）でも、±2 行の中央値で紙色 A になる
+        let a = [200, 190, 180];
+        let b = [40, 40, 40];
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_fn(8, 5, |x, y| {
+            // サンプル列（x=3、帯 4..=7 の外側）に y=1 だけ黒を置く
+            if x == 3 && y == 1 {
+                Rgb([0, 0, 0])
+            } else if x < 4 {
+                Rgb(a)
+            } else {
+                Rgb(b)
+            }
+        }));
+        EditOp::GapFill {
+            x0: 0.5,
+            y0: 0.0,
+            x1: 1.0,
+            y1: 1.0,
+            dir: GapFillDir::FillRight,
+        }
+        .apply(&mut img);
+        let rgb = img.to_rgb8();
+        for y in 0..5 {
+            for x in 4..8 {
+                assert_eq!(rgb.get_pixel(x, y), &Rgb(a), "row {y} band");
+            }
+        }
+    }
+
+    #[test]
+    fn gap_fill_tiny_band_is_noop() {
+        // 帯幅が 1px 未満に丸められる（x0=0.4999 → 4、x1=0.5 → 4）と no-op
+        let a = [200, 190, 180];
+        let b = [40, 40, 40];
+        let img = DynamicImage::ImageRgb8(RgbImage::from_fn(8, 4, |x, _| {
+            if x < 4 {
+                Rgb(a)
+            } else {
+                Rgb(b)
+            }
+        }));
+        let before = img.to_rgb8();
+        let mut img2 = img.clone();
+        EditOp::GapFill {
+            x0: 0.4999,
+            y0: 0.0,
+            x1: 0.5,
+            y1: 1.0,
+            dir: GapFillDir::FillRight,
+        }
+        .apply(&mut img2);
+        assert_eq!(img2.to_rgb8(), before);
+    }
+
+    #[test]
+    fn gap_fill_serde_roundtrip() {
+        let op = EditOp::GapFill {
+            x0: 0.1,
+            y0: 0.2,
+            x1: 0.9,
+            y1: 1.0,
+            dir: GapFillDir::FillLeft,
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        let back: EditOp = serde_json::from_str(&json).unwrap();
+        assert_eq!(op, back);
+        assert_eq!(back.label(), "隙間埋め");
     }
 }
