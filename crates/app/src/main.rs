@@ -81,6 +81,8 @@ enum Tool {
     Watermark,
     /// 隙間処理: 見開きの谷側の帯を周囲（ページ内容側の端）の色で埋める
     GapFill,
+    /// ページ挿入: 表示中スロットの前/後へ単色ページを 1 枚挿入する（undo 対象外の構造操作）
+    Insert,
 }
 
 impl Tool {
@@ -96,6 +98,7 @@ impl Tool {
             Tool::ColorMatch => "地色統一",
             Tool::Watermark => "透かし",
             Tool::GapFill => "隙間",
+            Tool::Insert => "挿入",
         }
     }
 
@@ -117,6 +120,7 @@ impl Tool {
             Tool::ColorMatch => "tool-color",
             Tool::Watermark => "tool-watermark",
             Tool::GapFill => "tool-gap",
+            Tool::Insert => "tool-insert",
         }
     }
 }
@@ -329,6 +333,9 @@ enum ParamNudge {
     SpotRadius(i32),
     ResizeW(i32),
     ResizeH(i32),
+    /// ページ挿入: 幅・高さの個別指定
+    InsertW(i32),
+    InsertH(i32),
     WatermarkStrength(i8),
     /// 地色統一: 適用率の増減（%）
     PullStrength(i32),
@@ -386,6 +393,13 @@ struct SpreadWindow {
     tool: Tool,
     /// 適用範囲
     scope: ApplyScope,
+    /// ページ挿入: 位置（前 = true / 後 = false）
+    insert_before: bool,
+    /// ページ挿入: 背景色（ページクリックでサンプル）。None なら未設定
+    insert_color: Option<[u8; 3]>,
+    /// ページ挿入: 幅・高さ（「基準ページに揃える」か個別ステッパーで設定）
+    insert_w: u32,
+    insert_h: u32,
     params: ParamState,
     /// トリミングのドラッグ中
     drag: Option<DragState>,
@@ -523,6 +537,10 @@ impl SpreadWindow {
             thumbs: HashMap::new(),
             tool: Tool::None,
             scope: ApplyScope::Visible,
+            insert_before: true,
+            insert_color: None,
+            insert_w: 1000,
+            insert_h: 1400,
             params: ParamState::default(),
             drag: None,
             crop: None,
@@ -885,6 +903,20 @@ impl SpreadWindow {
                 }
             }
         }
+        // ページ挿入は現在の基準ページ（「このページを基準」未指定なら縦最大）の実寸を初期値にする
+        if tool == Tool::Insert && self.page_count() > 0 {
+            let basis = self
+                .fit_basis
+                .map(|b| b.min(self.page_count() - 1))
+                .unwrap_or_else(|| self.tallest_page_index());
+            if let Some(id) = self.page_at(basis) {
+                let (w, h) = self.page_render_dims(id);
+                if w > 0 && h > 0 {
+                    self.insert_w = w;
+                    self.insert_h = h;
+                }
+            }
+        }
     }
 
     /// パラメータの増減（範囲内にクランプ）
@@ -914,6 +946,12 @@ impl SpreadWindow {
             }
             ParamNudge::ResizeH(d) => {
                 self.params.resize_h = (self.params.resize_h as i32 + d).clamp(1, 20000) as u32;
+            }
+            ParamNudge::InsertW(d) => {
+                self.insert_w = (self.insert_w as i32 + d).clamp(1, 20000) as u32;
+            }
+            ParamNudge::InsertH(d) => {
+                self.insert_h = (self.insert_h as i32 + d).clamp(1, 20000) as u32;
             }
             ParamNudge::WatermarkStrength(d) => {
                 self.watermark_strength = (self.watermark_strength + d as f32 * WM_STRENGTH_STEP)
@@ -1644,8 +1682,8 @@ impl SpreadWindow {
     fn toolbar_height(&self) -> f32 {
         TOOLBAR_R1_H
             + TOOLBAR_EDIT_H
-            // 地色統一と透かし除去は 2 行構成（モード行 + 状態行）、他は 1 行
-            + if matches!(self.tool, Tool::ColorMatch | Tool::Watermark) {
+            // 地色統一と透かし除去とページ挿入は 2 行構成（モード行 + 状態行）、他は 1 行
+            + if matches!(self.tool, Tool::ColorMatch | Tool::Watermark | Tool::Insert) {
                 TOOLBAR_PARAM_H * 2.0
             } else if self.tool.has_params() {
                 TOOLBAR_PARAM_H
@@ -2010,6 +2048,17 @@ impl SpreadWindow {
                     cx.notify();
                 }
             }
+            // ページ挿入: クリックで背景色をサンプル（表示中のページ上の色を使う）
+            Tool::Insert => {
+                if let Some(color) = self.sample_color_at(ev.position, window) {
+                    self.insert_color = Some(color);
+                    self.status = Some(format!(
+                        "背景色を選択: #{:02X}{:02X}{:02X}",
+                        color[0], color[1], color[2]
+                    ));
+                }
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -2252,6 +2301,69 @@ impl SpreadWindow {
         self.render_dims.clear();
     }
 
+    // ---- ページ挿入 ----
+
+    /// 「挿入」ボタン。表示中スロットの前/後へ単色ページを 1 枚挿入する。
+    /// ページ構造の操作のため undo（U）は対象外（U はページ内編集履歴のみを巻き戻す）。
+    fn do_insert(&mut self, cx: &mut Context<Self>) {
+        if self.page_count() == 0 {
+            self.status = Some("ページがありません".to_string());
+            return;
+        }
+        let Some([r, g, b]) = self.insert_color else {
+            self.status = Some("背景色を設定してください（ページをクリックで色を選択）".to_string());
+            return;
+        };
+        // 挿入位置: 表示中スロットを本の並び順 index で決める
+        // （見開き・左右反転の表示状態に依存しない。前 = 最小 index、後 = 最大 index + 1）
+        let slot = self.current_slot();
+        if slot.is_empty() {
+            return;
+        }
+        let first = *slot.iter().min().unwrap();
+        let last = *slot.iter().max().unwrap();
+        let index = if self.insert_before { first } else { last + 1 };
+        // サイズは model 側で 1×1 にクランプされる
+        let old_count = self.page_count();
+        let Some(_id) = self
+            .book
+            .insert_solid_page(index, self.insert_w, self.insert_h, [r, g, b])
+        else {
+            self.status = Some("挿入位置が不正です".to_string());
+            return;
+        };
+        // 挿入後に index がずれる状態を修正する（fit_basis は同じ論理ページを維持）
+        if let Some(b) = self.fit_basis
+            && b >= index
+            && b < old_count
+        {
+            self.fit_basis = Some(b + 1);
+        }
+        // 構造変更で参照がずれる一時状態（ページ index を保持するもの）はクリアする
+        self.crop = None;
+        self.crop_adjust = None;
+        self.gap_bands = None;
+        self.freehand = None;
+        self.color_poly = None;
+        self.spot_applied = None;
+        self.watermark_crops.clear();
+        self.drag = None;
+
+        // 挿入ページを表示する（offset はスロット基準なので再正規化）
+        self.selected = Some(index);
+        self.offset = self.slot_index_of(index);
+        let where_label = if self.insert_before {
+            format!("p.{} の前", first + 1)
+        } else {
+            format!("p.{} の後", last + 1)
+        };
+        self.status = Some(format!(
+            "#{:02X}{:02X}{:02X}・{}×{} のページを {} に挿入しました",
+            r, g, b, self.insert_w, self.insert_h, where_label
+        ));
+        cx.notify();
+    }
+
     // ---- 書き出し ----
 
     /// 既定の書き出し先。読み込み元ディレクトリの隣に <title>_mihiraki.cbz|.epub を置く。
@@ -2472,6 +2584,10 @@ impl SpreadWindow {
         self.range_shape = RangeShape::Freehand;
         self.exclude_colors.clear();
         self.pull_strength_pct = PULL_STRENGTH_DEFAULT;
+        self.insert_before = true;
+        self.insert_color = None;
+        self.insert_w = 1000;
+        self.insert_h = 1400;
         self.watermark_mode = WatermarkToolMode::Cutout;
         self.watermark_rect = None;
         self.watermark_crops.clear();
@@ -3901,6 +4017,7 @@ fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         Tool::ColorMatch,
         Tool::Watermark,
         Tool::GapFill,
+        Tool::Insert,
     ] {
         group = group.child(tool_button(
             tool.id(),
@@ -4022,6 +4139,74 @@ fn watermark_mode_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -
         )
 }
 
+/// ページ挿入: 位置（前/後）とサイズ（基準ページに揃える / 個別 W×H）の設定行。
+fn insert_size_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .h(px(TOOLBAR_PARAM_H))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("位置"))
+        .child(tool_button("in-before", "前", this.insert_before, cx, |this, _ev, _w, cx| {
+            this.insert_before = true;
+            cx.notify();
+        }))
+        .child(tool_button("in-after", "後", !this.insert_before, cx, |this, _ev, _w, cx| {
+            this.insert_before = false;
+            cx.notify();
+        }))
+        .child(div().w(px(12.0)))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("サイズ"))
+        .child(tool_button(
+            "in-basis",
+            "基準ページに揃える",
+            false,
+            cx,
+            |this, _ev, _w, cx| {
+                let count = this.page_count();
+                if count == 0 {
+                    this.status = Some("ページがありません".to_string());
+                    cx.notify();
+                    return;
+                }
+                // 基準ページ（「このページを基準」で選んだページ。未指定なら縦最大）
+                let basis = this
+                    .fit_basis
+                    .map(|b| b.min(count - 1))
+                    .unwrap_or_else(|| this.tallest_page_index());
+                let Some(id) = this.page_at(basis) else { return };
+                let (w, h) = this.page_render_dims(id);
+                this.insert_w = w;
+                this.insert_h = h;
+                this.status = Some(format!(
+                    "挿入サイズを基準ページ p.{} の実寸（{}×{}）に設定",
+                    basis + 1,
+                    w,
+                    h
+                ));
+                cx.notify();
+            },
+        ))
+        .child(div().w(px(12.0)))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("幅"))
+        .child(stepper("in-w-m100", "−100", ParamNudge::InsertW(-100), cx))
+        .child(stepper("in-w-m10", "−10", ParamNudge::InsertW(-10), cx))
+        .child(param_value(format!("{}", this.insert_w)))
+        .child(stepper("in-w-p10", "+10", ParamNudge::InsertW(10), cx))
+        .child(stepper("in-w-p100", "+100", ParamNudge::InsertW(100), cx))
+        .child(div().w(px(12.0)))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("高さ"))
+        .child(stepper("in-h-m100", "−100", ParamNudge::InsertH(-100), cx))
+        .child(stepper("in-h-m10", "−10", ParamNudge::InsertH(-10), cx))
+        .child(param_value(format!("{}", this.insert_h)))
+        .child(stepper("in-h-p10", "+10", ParamNudge::InsertH(10), cx))
+        .child(stepper("in-h-p100", "+100", ParamNudge::InsertH(100), cx))
+        .child(div().w(px(8.0)))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("px"))
+}
+
 /// パラメータ行（ツール選択中のみ表示）。値調整と適用を行う。
 fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     // 地色統一は「範囲の形」行 + 状態行、透かし除去は「モード」行 + 状態行の 2 行構成
@@ -4030,6 +4215,8 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
         bar = bar.child(color_shape_row(this, cx));
     } else if this.tool == Tool::Watermark {
         bar = bar.child(watermark_mode_row(this, cx));
+    } else if this.tool == Tool::Insert {
+        bar = bar.child(insert_size_row(this, cx));
     }
 
     let mut row = div()
@@ -4414,6 +4601,43 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 ))
                 .child(tool_button("gap-clear", "クリア", false, cx, |this, _ev, _w, cx| {
                     this.gap_bands = None;
+                    cx.notify();
+                }));
+        }
+        // ページ挿入: 背景色（クリックでサンプル）+ 挿入ボタン
+        Tool::Insert => {
+            row = row
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("背景色"))
+                .child(match this.insert_color {
+                    Some([r, g, b]) => div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(0x000000))
+                                .bg(rgb((r as u32) << 16 | (g as u32) << 8 | b as u32)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(FG))
+                                .child(format!("#{r:02X}{g:02X}{b:02X}")),
+                        )
+                        .into_any_element(),
+                    None => div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("未設定（ページをクリックで選択）")
+                        .into_any_element(),
+                })
+                .child(div().w(px(12.0)))
+                .child(tool_button("in-do", "挿入", true, cx, |this, _ev, _w, cx| {
+                    this.do_insert(cx);
                     cx.notify();
                 }));
         }
