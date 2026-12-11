@@ -10,7 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use image::DynamicImage;
 use quick_xml::{Reader, events::Event};
+use rayon::prelude::*;
 use zip::ZipArchive;
 
 use crate::book::Book;
@@ -110,11 +112,18 @@ pub fn load_book_from_args(args: &[PathBuf]) -> Result<Book, LoadError> {
         .unwrap_or_else(|| "Book".to_string());
 
     let mut book = Book::new(title);
-    for path in &files {
+    // デコードはページごとに独立なので rayon で並列化する（順序は保持される）
+    let decoded: Vec<Option<(DynamicImage, Vec<u8>)>> = files
+        .par_iter()
+        .map(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            let img = image::open(path).ok()?;
+            Some((img, bytes))
+        })
+        .collect();
+    for item in decoded {
         // 壊れた 1 枚は読み飛ばす（他ページへの影響なし）
-        if let Ok(img) = image::open(path)
-            && let Ok(bytes) = std::fs::read(path)
-        {
+        if let Some((img, bytes)) = item {
             book.add_page_with_bytes(img, bytes);
         }
     }
@@ -148,10 +157,17 @@ fn load_dir(dir: &Path) -> Result<Book, LoadError> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Book".to_string());
     let mut book = Book::new(title);
-    for path in files {
-        if let Ok(img) = image::open(&path)
-            && let Ok(bytes) = std::fs::read(&path)
-        {
+    // デコードはページごとに独立なので rayon で並列化する（順序は保持される）
+    let decoded: Vec<Option<(DynamicImage, Vec<u8>)>> = files
+        .par_iter()
+        .map(|path| {
+            let bytes = std::fs::read(path).ok()?;
+            let img = image::open(path).ok()?;
+            Some((img, bytes))
+        })
+        .collect();
+    for item in decoded {
+        if let Some((img, bytes)) = item {
             book.add_page_with_bytes(img, bytes);
         }
     }
@@ -194,9 +210,17 @@ fn load_cbz(path: &Path) -> Result<Book, LoadError> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "Book".to_string());
     let mut book = Book::new(title);
+    // エントリ読み出し（zip 伸長）は順次・エラーは致命的、デコードのみ並列化する
+    let mut entry_bytes: Vec<Vec<u8>> = Vec::with_capacity(names.len());
     for name in &names {
-        let bytes = read_entry(&mut archive, name)?;
-        if let Ok(img) = image::load_from_memory(&bytes) {
+        entry_bytes.push(read_entry(&mut archive, name)?);
+    }
+    let decoded: Vec<Option<DynamicImage>> = entry_bytes
+        .par_iter()
+        .map(|bytes| image::load_from_memory(bytes).ok())
+        .collect();
+    for (bytes, img) in entry_bytes.into_iter().zip(decoded) {
+        if let Some(img) = img {
             book.add_page_with_bytes(img, bytes);
         }
     }
@@ -232,6 +256,9 @@ fn load_epub(path: &Path) -> Result<Book, LoadError> {
         .unwrap_or_else(|| "Book".to_string());
     let mut book = Book::new(title);
 
+    // spine 順のたどりは順次（XHTML から画像パスを解決するため）。画像バイト列を
+    // 集めてからデコードのみ並列化する（デコードが一番重い処理のため）。
+    let mut img_bytes: Vec<Vec<u8>> = Vec::new();
     for idref in &parsed.spine {
         let Some((href, media)) = parsed.manifest.get(idref) else {
             continue; // spine が manifest に無い項目は読み飛ばす
@@ -239,10 +266,7 @@ fn load_epub(path: &Path) -> Result<Book, LoadError> {
         if media.starts_with("image/") {
             // 画像を直接 spine に置く固定レイアウト
             let full = resolve_zip_path(&opf_dir, href);
-            let bytes = read_entry(&mut archive, &full)?;
-            if let Ok(img) = image::load_from_memory(&bytes) {
-                book.add_page_with_bytes(img, bytes);
-            }
+            img_bytes.push(read_entry(&mut archive, &full)?);
             continue;
         }
         if media != "application/xhtml+xml" {
@@ -254,8 +278,14 @@ fn load_epub(path: &Path) -> Result<Book, LoadError> {
             continue; // 画像の無いページ（扉・目次等）はページ番号に含めない
         };
         let img_path = resolve_zip_path(&parent_dir(&full), &img_src);
-        let bytes = read_entry(&mut archive, &img_path)?;
-        if let Ok(img) = image::load_from_memory(&bytes) {
+        img_bytes.push(read_entry(&mut archive, &img_path)?);
+    }
+    let decoded: Vec<Option<DynamicImage>> = img_bytes
+        .par_iter()
+        .map(|bytes| image::load_from_memory(bytes).ok())
+        .collect();
+    for (bytes, img) in img_bytes.into_iter().zip(decoded) {
+        if let Some(img) = img {
             book.add_page_with_bytes(img, bytes);
         }
     }

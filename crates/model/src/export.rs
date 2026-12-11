@@ -15,6 +15,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use rayon::prelude::*;
 use image::DynamicImage;
 use zip::{
     write::SimpleFileOptions,
@@ -168,20 +169,89 @@ impl Book {
     }
 }
 
-/// スナップショットから Book を再構成する（タイトル・履歴・head 位置を保持）。
-fn book_from_snapshot(snapshot: &BookSnapshot) -> Result<Book, ExportError> {
-    let mut book = Book::new(snapshot.title.clone());
-    for snap in &snapshot.pages {
-        let img = image::load_from_memory(&snap.bytes).map_err(|e| {
-            ExportError::Io(io::Error::new(
-                ErrorKind::InvalidData,
-                format!("ページ画像の復元に失敗: {e}"),
-            ))
-        })?;
-        let id = book.add_page_with_bytes(img, snap.bytes.clone());
-        book.page_mut(id).unwrap().set_history(snap.history.clone());
+/// 並列処理のチャンク単位 = 論理コア数 × CHUNK_PER_CORE。1 チャンク分の計算が終わる
+/// たびに進捗を報告する（`&mut dyn FnMut` はスレッドを跨げないため、並列計算と
+/// 進捗報告は同一スレッド内でチャンク単位に切り替える）。
+const CHUNK_PER_CORE: usize = 4;
+
+/// スナップショットの 1 ページをデコードし、履歴を適用した画像を返す。
+/// ページごとに独立した純計算なので、並列（rayon）の処理単位に使える。
+fn render_snapshot_page(page: &PageSnapshot) -> Result<DynamicImage, ExportError> {
+    let mut img = image::load_from_memory(&page.bytes).map_err(|e| {
+        ExportError::Io(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("ページ画像の復元に失敗: {e}"),
+        ))
+    })?;
+    for op in page.history.applied() {
+        op.apply(&mut img);
     }
-    Ok(book)
+    Ok(img)
+}
+
+/// スナップショットの全ページを並列に「デコード → 履歴適用 → エンコード」し、
+/// ページ順どおりのバイト列を返す。エンコードは CPU バウンドのため、
+/// コア数が多いほど書き出しが速くなる（進捗はチャンク単位で報告）。
+fn render_encode_all(
+    snapshot: &BookSnapshot,
+    options: &ExportOptions,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<Vec<u8>>, ExportError> {
+    let count = snapshot.pages.len();
+    let chunk = chunk_size();
+    let mut out = Vec::with_capacity(count);
+    let mut done = 0usize;
+    for slice in snapshot.pages.chunks(chunk) {
+        let batch: Result<Vec<Vec<u8>>, ExportError> = slice
+            .par_iter()
+            .map(|page| {
+                let img = render_snapshot_page(page)?;
+                Ok(encode_image(&img, options))
+            })
+            .collect();
+        let batch = batch?;
+        done += batch.len();
+        out.extend(batch);
+        progress(done, count);
+    }
+    Ok(out)
+}
+
+/// EPUB 用: 全ページを並列にレンダリングし、(寸法, エンコード済みバイト列) を返す。
+/// 寸法と画像バイト列を 1 パスで得る（デコードは 1 ページ 1 回）。
+fn render_encode_with_dims(
+    snapshot: &BookSnapshot,
+    options: &ExportOptions,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<Vec<((u32, u32), Vec<u8>)>, ExportError> {
+    let count = snapshot.pages.len();
+    let chunk = chunk_size();
+    let mut out = Vec::with_capacity(count);
+    let mut done = 0usize;
+    for slice in snapshot.pages.chunks(chunk) {
+        let batch: Result<Vec<((u32, u32), Vec<u8>)>, ExportError> = slice
+            .par_iter()
+            .map(|page| {
+                let img = render_snapshot_page(page)?;
+                let dims = (img.width(), img.height());
+                let bytes = encode_image(&img, options);
+                Ok((dims, bytes))
+            })
+            .collect();
+        let batch = batch?;
+        done += batch.len();
+        out.extend(batch);
+        progress(done, count);
+    }
+    Ok(out)
+}
+
+/// 並列チャンクのサイズ（論理コア数 × 4、最低 1）。
+fn chunk_size() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().saturating_mul(CHUNK_PER_CORE))
+        .unwrap_or(1)
+        .max(1)
 }
 
 /// 凍結（履歴焼き込み）の計算結果 1 ページ分。
@@ -198,43 +268,48 @@ pub struct FreezeResult {
 ///
 /// ページごとに「元バイト列をデコード → 適用中の履歴を適用 → 元形式で再エンコード」し、
 /// 結果を返す。適用中の履歴が無いページはスキップ（結果に含めない）。
-/// `progress(done, total)` の total は対象ページ数。
+/// ページは互いに独立なので rayon で並列に計算する（進捗はチャンク単位で報告）。
+/// `progress(done, total)` の total は焼き込み対象ページ数。
 pub fn compute_freeze(
     snapshot: &BookSnapshot,
     targets: &[usize],
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<FreezeResult>, ExportError> {
+    // 焼き込み対象（履歴が空でないページ）の index 列に絞る
+    let indices: Vec<usize> = snapshot
+        .pages
+        .iter()
+        .enumerate()
+        .filter(|(i, snap)| targets.contains(i) && !snap.history.applied().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    let total = indices.len();
+    let chunk = chunk_size();
+    let mut results = Vec::with_capacity(total);
     let mut done = 0usize;
-    let mut results = Vec::new();
-    for (i, snap) in snapshot.pages.iter().enumerate() {
-        if !targets.contains(&i) {
-            continue;
-        }
-        done += 1;
-        progress(done, targets.len());
-        if snap.history.applied().is_empty() {
-            continue;
-        }
-        let mut img = image::load_from_memory(&snap.bytes).map_err(|e| {
-            ExportError::Io(io::Error::new(
-                ErrorKind::InvalidData,
-                format!("ページ画像の復元に失敗: {e}"),
-            ))
-        })?;
-        for op in snap.history.applied() {
-            op.apply(&mut img);
-        }
-        let options = ExportOptions {
-            format: ExportFormat::Cbz,
-            image_format: freeze_image_format(&snap.bytes),
-            ..ExportOptions::default()
-        };
-        let bytes = encode_image(&img, &options);
-        results.push(FreezeResult {
-            index: i,
-            source: img,
-            bytes,
-        });
+    for slice in indices.chunks(chunk) {
+        let batch: Result<Vec<FreezeResult>, ExportError> = slice
+            .par_iter()
+            .map(|&i| {
+                let snap = &snapshot.pages[i];
+                let img = render_snapshot_page(snap)?;
+                let options = ExportOptions {
+                    format: ExportFormat::Cbz,
+                    image_format: freeze_image_format(&snap.bytes),
+                    ..ExportOptions::default()
+                };
+                let bytes = encode_image(&img, &options);
+                Ok(FreezeResult {
+                    index: i,
+                    source: img,
+                    bytes,
+                })
+            })
+            .collect();
+        let batch = batch?;
+        done += batch.len();
+        results.extend(batch);
+        progress(done, total);
     }
     Ok(results)
 }
@@ -272,15 +347,15 @@ pub fn export_book_progress(
 
 /// スナップショットを書き出す（バックグラウンドスレッド用の本体）。
 ///
-/// スナップショットから Book を再構成して書き進めるため、元の本とは独立に動く
-/// （書き出し中も UI 側で元の本を編集・保存しても影響しない）。
+/// スナップショット（元バイト列 + 編集履歴）から直接レンダリングするため、
+/// 元の本とは独立に動く（書き出し中も UI 側で元の本を編集・保存しても影響しない）。
+/// ページのデコード・エンコードは rayon で並列実行する。
 pub fn export_book_snapshot(
     snapshot: &BookSnapshot,
     options: &ExportOptions,
     out_path: &Path,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(), ExportError> {
-    let mut book = book_from_snapshot(snapshot)?;
     let mut tmp_name = out_path.as_os_str().to_os_string();
     tmp_name.push(".tmp");
     let tmp_path = Path::new(&tmp_name).to_path_buf();
@@ -288,8 +363,8 @@ pub fn export_book_snapshot(
     let result = (|| -> Result<(), ExportError> {
         let file = File::create(&tmp_path)?;
         match options.format {
-            ExportFormat::Cbz => write_cbz(&mut book, options, file, progress),
-            ExportFormat::Epub => write_epub(&mut book, options, file, progress),
+            ExportFormat::Cbz => write_cbz(snapshot, options, file, progress),
+            ExportFormat::Epub => write_epub(snapshot, options, file, progress),
         }
     })();
 
@@ -307,22 +382,20 @@ pub fn export_book_snapshot(
 
 // ---- CBZ ----
 
+/// 書き出し実行部（CBZ）。ページの「デコード → 履歴適用 → エンコード」は並列で行い、
+/// ZIP ヘッダ（順序が意味を持つ）のみ直列で書き出す。
 fn write_cbz(
-    book: &mut Book,
+    snapshot: &BookSnapshot,
     options: &ExportOptions,
     file: File,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(), ExportError> {
-    let ids: Vec<_> = book.pages().iter().map(|p| p.id()).collect();
+    let count = snapshot.pages.len();
+    let encoded = render_encode_all(snapshot, options, progress)?;
     let mut zw = ZipWriter::new(file);
     let entry_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    let pad = page_name_pad(ids.len());
-    for (i, id) in ids.iter().enumerate() {
-        progress(i + 1, ids.len());
-        let img = book.render_page(*id).ok_or_else(|| {
-            io::Error::new(ErrorKind::NotFound, format!("ページ {i} の描画に失敗"))
-        })?;
-        let bytes = encode_image(img, options);
+    let pad = page_name_pad(count);
+    for (i, bytes) in encoded.into_iter().enumerate() {
         let name = format!(
             "page{:0width$}.{}",
             i + 1,
@@ -349,32 +422,20 @@ const CONTAINER_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 "#;
 
 fn write_epub(
-    book: &mut Book,
+    snapshot: &BookSnapshot,
     options: &ExportOptions,
     file: File,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(), ExportError> {
-    let count = book.page_count();
+    let count = snapshot.pages.len();
     let pad = page_name_pad(count);
     let image_ext = options.image_format.ext();
     let media_type = options.image_format.media_type();
-    let ids: Vec<_> = book.pages().iter().map(|p| p.id()).collect();
-    // 作業ステップ数 = 寸法収集（初回描画）+ ページ本体の書き込み
-    let total_steps = count * 2;
+    // 全ページを並列にレンダリングし、寸法 + エンコード済みバイト列を 1 パスで得る
+    let arts = render_encode_with_dims(snapshot, options, progress)?;
 
-    // ページごとの原寸（viewport と manifest に必要）。render キャッシュが効くため 2 巡目は軽い。
-    let mut dims = Vec::with_capacity(count);
-    for (i, id) in ids.iter().enumerate() {
-        progress(i + 1, total_steps);
-        let (w, h) = book
-            .render_page(*id)
-            .map(|img| (img.width(), img.height()))
-            .unwrap_or((1, 1));
-        dims.push((w, h));
-    }
-
-    let title = book.title();
-    let uuid = make_uuid(title, count);
+    let title = snapshot.title.clone();
+    let uuid = make_uuid(&title, count);
     let modified = iso8601_utc_modified();
 
     let mut zw = ZipWriter::new(file);
@@ -390,24 +451,18 @@ fn write_epub(
 
     zw.start_file("OEBPS/content.opf", deflated)?;
     zw.write_all(
-        content_opf(title, &uuid, &modified, count, media_type, image_ext, pad).as_bytes(),
+        content_opf(&title, &uuid, &modified, count, media_type, image_ext, pad).as_bytes(),
     )?;
 
     zw.start_file("OEBPS/nav.xhtml", deflated)?;
-    zw.write_all(nav_xhtml(title, count, pad).as_bytes())?;
+    zw.write_all(nav_xhtml(&title, count, pad).as_bytes())?;
 
-    for (i, id) in ids.iter().enumerate() {
+    for (i, ((w, h), bytes)) in arts.into_iter().enumerate() {
         let n = i + 1;
-        progress(count + i + 1, total_steps);
-        let (w, h) = dims[i];
         let page_name = format!("page{:0width$}", n, width = pad);
         zw.start_file(format!("OEBPS/pages/{page_name}.xhtml"), deflated)?;
         zw.write_all(page_xhtml(n, w, h, image_ext, page_name.as_str()).as_bytes())?;
 
-        let img = book.render_page(*id).ok_or_else(|| {
-            io::Error::new(ErrorKind::NotFound, format!("ページ {n} の描画に失敗"))
-        })?;
-        let bytes = encode_image(img, options);
         zw.start_file(format!("OEBPS/images/{page_name}.{image_ext}"), deflated)?;
         zw.write_all(&bytes)?;
     }
@@ -829,10 +884,8 @@ mod tests {
             })
             .unwrap();
             // 最終ステップで total == done になり、進捗は単調増加する
-            let expected_total = match format {
-                ExportFormat::Cbz => 3,
-                ExportFormat::Epub => 6, // 寸法収集 + 書き込みの 2 巡
-            };
+            // （どちらの形式も総数 = ページ数。並列エンコードの進捗はチャンク単位で報告）
+            let expected_total = 3;
             assert_eq!(steps.last(), Some(&(expected_total, expected_total)), "{format:?}: {steps:?}");
             assert!(
                 steps.windows(2).all(|w| w[0].0 <= w[1].0),
@@ -872,8 +925,8 @@ mod tests {
             (30, 20)
         );
         assert_eq!(results[1].index, 2);
-        // total は対象ページ数（3）、最終ステップで done == total
-        assert_eq!(steps.last(), Some(&(3, 3)));
+        // total は焼き込み対象（履歴あり）ページ数 = 2、最終ステップで done == total
+        assert_eq!(steps.last(), Some(&(2, 2)));
         assert!(steps.windows(2).all(|w| w[0].0 <= w[1].0));
 
         // 再エンコードは元形式（JPEG → JPEG）になる
