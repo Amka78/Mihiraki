@@ -238,6 +238,27 @@ impl Book {
         id
     }
 
+    /// index 位置（0..=ページ数。末尾は index == page_count()）へ単色ページを挿入する。
+    /// 読み込み元バイト列は持たないため、.miho 保存・書き出しでは PNG フォールバックになる。
+    /// index が範囲外なら None。サイズは最低 1×1 にクランプする。
+    pub fn insert_solid_page(&mut self, index: usize, w: u32, h: u32, color: [u8; 3]) -> Option<PageId> {
+        if index > self.pages.len() {
+            return None;
+        }
+        let id = PageId(self.next_page_id);
+        self.next_page_id += 1;
+        let source = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            w.max(1),
+            h.max(1),
+            image::Rgb(color),
+        ));
+        let page = Page::new(id, source);
+        let rest = self.pages.split_off(index);
+        self.pages.push(page);
+        self.pages.extend(rest);
+        Some(id)
+    }
+
     pub fn remove_page(&mut self, id: PageId) -> bool {
         let before = self.pages.len();
         self.pages.retain(|p| p.id != id);
@@ -512,5 +533,46 @@ mod tests {
         assert_eq!(page.history().applied().len(), 1);
         assert_eq!(page.source_bytes().unwrap(), jpeg);
         assert!(!page.can_unfreeze());
+    }
+
+    #[test]
+    fn insert_solid_page_at_front_middle_end() {
+        let mut book = Book::new("挿入テスト");
+        let a = book.add_page(page_img(2, 2, [255, 0, 0]));
+        let b = book.add_page(page_img(2, 2, [0, 255, 0]));
+
+        // 末尾挿入（index = len）
+        let c = book.insert_solid_page(2, 5, 6, [0, 0, 255]).unwrap();
+        // 先頭挿入
+        let d = book.insert_solid_page(0, 3, 4, [200, 200, 200]).unwrap();
+        // 中間挿入（index 2 = a と b の間）
+        let e = book.insert_solid_page(2, 1, 1, [128, 128, 128]).unwrap();
+
+        assert_eq!(book.page_count(), 5);
+        let ids: Vec<PageId> = book.pages().iter().map(|p| p.id()).collect();
+        assert_eq!(ids, vec![d, a, e, b, c]);
+
+        // 指定色・サイズの単色画像になる。読み込み元バイト列は持たない（PNG フォールバック）
+        let img = book.render_page(e).unwrap();
+        assert_eq!((img.width(), img.height()), (1, 1));
+        assert!(book.page(e).unwrap().source_bytes().is_none());
+        let img = book.render_page(c).unwrap();
+        assert_eq!((img.width(), img.height()), (5, 6));
+        assert_eq!(img.to_rgb8().get_pixel(4, 5), &image::Rgb([0, 0, 255]));
+    }
+
+    #[test]
+    fn insert_solid_page_bounds_and_min_size() {
+        let mut book = Book::new("挿入テスト");
+        book.add_page(page_img(2, 2, [255, 0, 0]));
+        // index == len は末尾挿入として有効
+        assert!(book.insert_solid_page(1, 1, 1, [0, 0, 0]).is_some());
+        // 範囲外は None
+        assert!(book.insert_solid_page(3, 1, 1, [0, 0, 0]).is_none());
+        // サイズ 0 は 1×1 にクランプされる
+        let id = book.insert_solid_page(0, 0, 0, [9, 9, 9]).unwrap();
+        let img = book.render_page(id).unwrap();
+        assert_eq!((img.width(), img.height()), (1, 1));
+        assert_eq!(img.to_rgb8().get_pixel(0, 0), &image::Rgb([9, 9, 9]));
     }
 }
