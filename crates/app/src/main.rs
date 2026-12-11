@@ -202,12 +202,6 @@ struct GapBands {
     bands: Vec<GapBand>,
 }
 
-/// ページの左右端列（行順・RGBA）。タイル間の隙間帯を埋める表示用キャッシュ。
-struct EdgeColumns {
-    left: Vec<[u8; 4]>,
-    right: Vec<[u8; 4]>,
-}
-
 /// 地色統一: フリーハンド範囲の描画中状態（ウィンドウ座標の頂点列）
 struct FreehandState {
     /// 描画開始ページの index
@@ -282,7 +276,8 @@ const TOOLBAR_EDIT_H: f32 = 30.0;
 /// 書き出し行の高さ
 const TOOLBAR_EXPORT_H: f32 = 30.0;
 const CANVAS_PAD: f32 = 8.0;
-const TILE_GAP: f32 = 4.0;
+/// 見開き 2 ページ間の隙間（ユーザー要望で 0: 見開きは 2 枚を隣接表示する）
+const TILE_GAP: f32 = 0.0;
 /// 右サイドパネル（ページ一覧）の幅
 const PANEL_W: f32 = 184.0;
 /// パネル内サムネイルの縮小キャッシュ上限（モデルの render_thumb に渡す）
@@ -362,9 +357,6 @@ struct SpreadWindow {
     watermark_preview: Option<Arc<RenderImage>>,
     /// 隙間処理: 確定済みの帯（見開きの谷側）。「適用」で各ページへ push される
     gap_bands: Option<GapBands>,
-    /// 隙間処理: PageId → (revision, 左右端列)。タイル間の帯を埋める表示用。revision が
-    /// 変わったら再取得する（表示キャッシュ images と同じキー）
-    edge_cols: HashMap<PageId, (u64, EdgeColumns)>,
     /// クリックで選択中のページ index（単独表示・基準ページの切替対象）
     selected: Option<usize>,
     /// 画像の表示方法
@@ -471,7 +463,6 @@ impl SpreadWindow {
             watermark_strength: WM_STRENGTH_DEFAULT,
             watermark_preview: None,
             gap_bands: None,
-            edge_cols: HashMap::new(),
             selected: None,
             fit_mode: ImageFitMode::FitWindow,
             fit_basis: None,
@@ -567,10 +558,6 @@ impl SpreadWindow {
         }
         let rendered = self.book.render_page(id)?;
         self.render_dims.insert(id, (rendered.width(), rendered.height()));
-        // タイル間の隙間帯を埋めるための端列キャッシュ（表示専用・revision キー）
-        if let Some(edges) = page_edge_columns(rendered) {
-            self.edge_cols.insert(id, (revision, edges));
-        }
         let image = Arc::new(to_render_image(rendered));
         self.images.insert(id, (revision, image.clone()));
         Some(image)
@@ -663,70 +650,6 @@ impl SpreadWindow {
             origin: Point::new(px(x), px(y)),
             size: size(px(w), px(h)),
         }
-    }
-
-    /// 見開きのタイル間の隙間帯（TILE_GAP 分）を、左右ページの端列の色で行ごとに
-    /// ブレンドして埋めた帯要素を返す。縦は両ページが重なる範囲のみ・表示専用。
-    /// 端列キャッシュが無い（ページを再合成していない）ときは None。
-    fn gap_strip(
-        &mut self,
-        li: PageId,
-        l: Bounds<Pixels>,
-        ri: PageId,
-        r: Bounds<Pixels>,
-        window: &mut Window,
-    ) -> Option<impl IntoElement> {
-        let scale = self.display_scale(window).max(0.01);
-        let (_, lc) = self.edge_cols.get(&li)?;
-        let (_, rc) = self.edge_cols.get(&ri)?;
-        let x0 = f32::from(l.origin.x) + f32::from(l.size.width);
-        let x1 = f32::from(r.origin.x);
-        let width = ((x1 - x0).ceil()).max(1.0) as u32;
-        let y_top = f32::from(l.origin.y).max(f32::from(r.origin.y));
-        let y_bot = (f32::from(l.origin.y) + f32::from(l.size.height))
-            .min(f32::from(r.origin.y) + f32::from(r.size.height));
-        if y_bot <= y_top {
-            return None;
-        }
-        let height = (y_bot - y_top).ceil() as u32;
-        let l_top = f32::from(l.origin.y);
-        let r_top = f32::from(r.origin.y);
-        let (lh, rh) = (lc.left.len().max(1) as f32, rc.right.len().max(1) as f32);
-        let mut data = Vec::with_capacity(width as usize * height as usize * 4);
-        for i in 0..height {
-            let y = y_top + i as f32;
-            let ly = (((y - l_top) / scale).clamp(0.0, lh - 1.0)).round() as usize;
-            let ry = (((y - r_top) / scale).clamp(0.0, rh - 1.0)).round() as usize;
-            let left = lc.left[ly];
-            let right = rc.right[ry];
-            for c in 0..width {
-                let t = if width <= 1 {
-                    0.5
-                } else {
-                    c as f32 / (width - 1) as f32
-                };
-                data.push(blend_u8(left[0], right[0], t));
-                data.push(blend_u8(left[1], right[1], t));
-                data.push(blend_u8(left[2], right[2], t));
-                data.push(255);
-            }
-        }
-        let strip = image::RgbaImage::from_raw(width, height, data)?;
-        let render = Arc::new(to_render_image(&image::DynamicImage::ImageRgba8(strip)));
-        Some(
-            div()
-                .absolute()
-                .left(px(x0))
-                .top(px(y_top))
-                .w(px(x1 - x0))
-                .h(px(y_bot - y_top))
-                .child(
-                    img(render)
-                        .w(px(x1 - x0))
-                        .h(px(y_bot - y_top))
-                        .object_fit(ObjectFit::Fill),
-                ),
-        )
     }
 
     fn visible_page_ids(&self) -> Vec<PageId> {
@@ -2043,7 +1966,6 @@ impl SpreadWindow {
             self.images.clear();
             self.render_dims.clear();
             self.thumbs.clear();
-            self.edge_cols.clear();
         }
         self.freeze_state = FreezeState::Done(if restored > 0 {
             format!("{} ページの凍結を戻しました", restored)
@@ -2106,7 +2028,6 @@ impl SpreadWindow {
         self.images.clear();
         self.render_dims.clear();
         self.thumbs.clear();
-        self.edge_cols.clear();
         self.selected = None;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
@@ -2467,7 +2388,6 @@ async fn poll_freeze_apply(
                         this.images.clear();
                         this.render_dims.clear();
                         this.thumbs.clear();
-                        this.edge_cols.clear();
                     }
                     let mut msg = format!("{} ページを凍結", applied);
                     if skipped > 0 {
@@ -2706,15 +2626,6 @@ fn canvas(
         row = row.child(page_tile(*index, rect.clone(), image, selected));
     }
 
-    // 隙間処理: 見開きのタイル間の隙間帯を、左右ページの端列の色のブレンドで埋めて
-    // 継ぎ目なく見せる（表示専用。ページ編集とは独立。canvas_tiles・マウス変換は不変）
-    if tiles.len() == 2 {
-        if let (Some(li), Some(ri)) = (this.page_at(tiles[0].0), this.page_at(tiles[1].0))
-            && let Some(strip) = this.gap_strip(li, tiles[0].1, ri, tiles[1].1, window)
-        {
-            row = row.child(strip);
-        }
-    }
     // 隙間処理: ドラッグ中は半透明矩形、確定後は緑の閉じた輪郭（ページごとの帯）で表示する
     if this.tool == Tool::GapFill {
         if let Some(drag) = &this.drag {
@@ -3040,7 +2951,6 @@ fn page_tile(
         .top(px(f32::from(rect.origin.y)))
         .w(px(w))
         .h(px(h))
-        .rounded_sm()
         .overflow_hidden()
         .child(img(image).w(px(w)).h(px(h)).object_fit(ObjectFit::Fill))
         .child(
@@ -4215,28 +4125,6 @@ fn export_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
             .into_any_element(),
     });
     row.into_any_element()
-}
-
-/// DynamicImage の左右端列を RGBA で取り出す（幅 2px 未満・空は None）。
-/// 見開きのタイル間の隙間帯を埋める表示用。
-fn page_edge_columns(img: &image::DynamicImage) -> Option<EdgeColumns> {
-    let rgba = img.to_rgba8();
-    let (w, h) = rgba.dimensions();
-    if w < 2 || h == 0 {
-        return None;
-    }
-    let mut left = Vec::with_capacity(h as usize);
-    let mut right = Vec::with_capacity(h as usize);
-    for y in 0..h {
-        left.push(rgba.get_pixel(0, y).0);
-        right.push(rgba.get_pixel(w - 1, y).0);
-    }
-    Some(EdgeColumns { left, right })
-}
-
-/// byte の線形ブレンド（t=0 で a、t=1 で b）。隙間帯の列色補間に使う。
-fn blend_u8(a: u8, b: u8, t: f32) -> u8 {
-    (a as f32 * (1.0 - t) + b as f32 * t).round().clamp(0.0, 255.0) as u8
 }
 
 /// DynamicImage を GPUI の表示画像へ変換する（RenderImage は BGRA を期待）。
