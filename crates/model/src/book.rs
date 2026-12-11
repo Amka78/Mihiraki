@@ -441,11 +441,9 @@ impl Book {
                 .min(max_h as f32 / h.max(1) as f32)
                 .min(1.0);
             if scale < 1.0 {
-                img.resize(
-                    (w as f32 * scale).round().max(1.0) as u32,
-                    (h as f32 * scale).round().max(1.0) as u32,
-                    image::imageops::FilterType::Triangle,
-                )
+                let tw = (w as f32 * scale).round().max(1.0) as u32;
+                let th = (h as f32 * scale).round().max(1.0) as u32;
+                downscale_pyramid(img, tw, th)
             } else {
                 img.clone()
             }
@@ -453,6 +451,30 @@ impl Book {
         self.thumbs.insert(id, ThumbEntry { source_gen: src_gen, revision: rev, image: thumb });
         self.thumbs.get(&id).map(|t| &t.image)
     }
+}
+
+/// 画像を 0.5 倍ずつ段階的に縮小してから最終サイズへ丸める（ピラミッド縮小）。
+/// 大きな縮小率（例: 3000px → 160px）では、1 回の Triangle resize が出力画素ごとに
+/// 広いソース領域をサンプリングするのに対し、0.5 倍ステップでは常に 4:1 のサンプリングで
+/// 済むため全コストが大幅に下がる。縦横比は各ステップで保持される。
+fn downscale_pyramid(img: &DynamicImage, tw: u32, th: u32) -> DynamicImage {
+    let (mut w, mut h) = (img.width(), img.height());
+    if w <= tw || h <= th {
+        return img.clone();
+    }
+    let mut cur = img.clone();
+    // 両辺が目標の 2 倍を下回るまで 0.5 倍を繰り返す（最後に正確なサイズへ合わせる）
+    while (w.max(1) > tw.saturating_mul(2)) || (h.max(1) > th.saturating_mul(2)) {
+        let nw = (w / 2).max(1);
+        let nh = (h / 2).max(1);
+        cur = cur.resize(nw, nh, image::imageops::FilterType::Triangle);
+        w = nw;
+        h = nh;
+    }
+    if w != tw || h != th {
+        cur = cur.resize(tw.max(1), th.max(1), image::imageops::FilterType::Triangle);
+    }
+    cur
 }
 
 #[cfg(test)]
@@ -770,5 +792,20 @@ mod tests {
         book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
         let t2 = book.render_thumb(id, 100, 100).unwrap().clone();
         assert_eq!((t2.width(), t2.height()), (100, 50));
+    }
+
+    /// ピラミッド縮小: 大きな画像でも指定寸法へ縮小され、縦横比と内容（単色）が保たれる。
+    #[test]
+    fn thumb_pyramid_downscales_large_page() {
+        let mut book = Book::new("ピラミッドテスト");
+        let id = book.add_page(page_img(3000, 2000, [10, 10, 10]));
+        // 3000x2000 → 160x240 枠に収める = 160x106.7 → 160x107
+        let t = book.render_thumb(id, 160, 240).unwrap().clone();
+        assert_eq!((t.width(), t.height()), (160, 107));
+        // 単色画像は縮小後も単色のまま
+        let rgb = t.to_rgb8();
+        assert_eq!(rgb.get_pixel(80, 53), &image::Rgb([10, 10, 10]));
+        assert_eq!(rgb.get_pixel(0, 0), &image::Rgb([10, 10, 10]));
+        assert_eq!(rgb.get_pixel(159, 106), &image::Rgb([10, 10, 10]));
     }
 }

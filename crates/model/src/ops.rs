@@ -206,6 +206,9 @@ fn apply_pull_to_base(
 
     // RGBA で一度に処理（他操作と同じく Rgba8 に正規化される）
     let mut rgba = img.to_rgba8();
+    let stride = rgba.width() as usize * 4;
+    // DerefMut で生バッファ（Rgba8 は 1 画素 4 バイト連続）を直接触る
+    let raw: &mut [u8] = &mut *rgba;
     let strength = strength.clamp(0.0, 1.0) as f32;
     let n = pts.len();
     // 走査線ごとに辺との交差 X を求め、交差ペアの間を「範囲内」としてマークする
@@ -233,25 +236,22 @@ fn apply_pull_to_base(
                 inside[k as usize] = true;
             }
         }
+        // 生バッファ直接アクセス（get_pixel/put_pixel の呼び出しと境界検査を避ける）
+        let row = y as usize * stride;
         for (k, &is_in) in inside.iter().enumerate() {
             if !is_in {
                 continue;
             }
-            let px = (x0 + k as i64) as u32;
-            let py = y as u32;
-            let p = rgba.get_pixel(px, py);
+            let o = row + (x0 + k as i64) as usize * 4;
+            let p = [raw[o], raw[o + 1], raw[o + 2]];
             // 除外色に近い画素は引き寄せない（適用値を上げても変わらない）
-            if is_excluded([p[0], p[1], p[2]], exclude) {
+            if is_excluded(p, exclude) {
                 continue;
             }
-            let mut out = [0u8; 4];
-            for c in 0..3 {
-                out[c] = ((base[c] as f32) * strength + p[c] as f32 * (1.0 - strength))
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-            }
-            out[3] = p[3];
-            rgba.put_pixel(px, py, image::Rgba(out));
+            raw[o] = pull_blend(p[0], base[0], strength);
+            raw[o + 1] = pull_blend(p[1], base[1], strength);
+            raw[o + 2] = pull_blend(p[2], base[2], strength);
+            // アルファは変化しない
         }
     }
     *img = DynamicImage::ImageRgba8(rgba);
@@ -268,12 +268,23 @@ fn is_excluded(pixel: [u8; 3], exclude: &[[u8; 3]]) -> bool {
     })
 }
 
+/// 地色統一のブレンド: pixel' = base*strength + pixel*(1-strength)。
+fn pull_blend(pixel: u8, base: u8, strength: f32) -> u8 {
+    ((base as f32) * strength + pixel as f32 * (1.0 - strength))
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
 /// 各チャンネル独立のメディアンフィルタ（image 0.25 には median_filter が無いため自前）。
 /// 窓は (2*radius+1)²、境界は窓内の有効ピクセルのみで中央値を取る。
+/// 生バッファを直接走査する（get_pixel の画素ごとの関数呼び出しを避ける）。
 fn median_filter_rgb(img: &RgbImage, radius: u32) -> RgbImage {
     let (w, h) = img.dimensions();
     let r = radius as i64;
+    let stride = w as usize * 3;
+    let in_raw = img.as_raw();
     let mut out = RgbImage::new(w, h);
+    let out_raw: &mut [u8] = &mut *out;
     for y in 0..h {
         for x in 0..w {
             let mut chans = [Vec::new(), Vec::new(), Vec::new()];
@@ -282,17 +293,20 @@ fn median_filter_rgb(img: &RgbImage, radius: u32) -> RgbImage {
                     let xx = x as i64 + dx;
                     let yy = y as i64 + dy;
                     if xx >= 0 && yy >= 0 && xx < w as i64 && yy < h as i64 {
-                        let p = img.get_pixel(xx as u32, yy as u32);
-                        chans[0].push(p[0]);
-                        chans[1].push(p[1]);
-                        chans[2].push(p[2]);
+                        let o = yy as usize * stride + xx as usize * 3;
+                        chans[0].push(in_raw[o]);
+                        chans[1].push(in_raw[o + 1]);
+                        chans[2].push(in_raw[o + 2]);
                     }
                 }
             }
             for c in 0..3 {
                 chans[c].sort_unstable();
             }
-            out.put_pixel(x, y, Rgb([chans[0][chans[0].len() / 2], chans[1][chans[1].len() / 2], chans[2][chans[2].len() / 2]]));
+            let o = y as usize * stride + x as usize * 3;
+            out_raw[o] = chans[0][chans[0].len() / 2];
+            out_raw[o + 1] = chans[1][chans[1].len() / 2];
+            out_raw[o + 2] = chans[2][chans[2].len() / 2];
         }
     }
     out
@@ -300,6 +314,7 @@ fn median_filter_rgb(img: &RgbImage, radius: u32) -> RgbImage {
 
 /// 黒点 black を 0、白点 white を 255 にリマップし、ガンマ補正をかける。
 /// ガンマの指数は 1/gamma（gamma > 1 で暗部が明るくなる）。
+/// 生バッファを直接走査する（get_pixel + from_fn の画素ごとの関数呼び出しを避ける）。
 fn apply_level(img: &mut DynamicImage, black: u8, white: u8, gamma: f32) {
     if black >= white {
         return;
@@ -315,20 +330,26 @@ fn apply_level(img: &mut DynamicImage, black: u8, white: u8, gamma: f32) {
 
     let src = img.to_rgb8();
     let (w, h) = (src.width(), src.height());
-    let out = RgbImage::from_fn(w, h, |x, y| {
-        let p = src.get_pixel(x, y);
-        Rgb([map(p[0]), map(p[1]), map(p[2])])
-    });
-    *img = DynamicImage::ImageRgb8(out);
+    let in_raw = src.as_raw();
+    let mut out = Vec::with_capacity(in_raw.len());
+    for p in in_raw.chunks_exact(3) {
+        out.push(map(p[0]));
+        out.push(map(p[1]));
+        out.push(map(p[2]));
+    }
+    *img = DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, out).unwrap());
 }
 
 /// 指定円（中心 x, y, 半径 radius）を、その周囲のリング状領域の中央値で塗りつぶす。
+/// 生バッファを直接走査する（get_pixel/put_pixel の画素ごとの関数呼び出しを避ける）。
 fn apply_spot_remove(img: &mut DynamicImage, x: u32, y: u32, radius: u32) {
     let r = radius.max(1) as i64;
     let mut rgb = img.to_rgb8();
     let (w, h) = (rgb.width(), rgb.height());
     let cx = (x as i64).min(w as i64 - 1).max(0);
     let cy = (y as i64).min(h as i64 - 1).max(0);
+    let stride = w as usize * 3;
+    let raw: &mut [u8] = &mut *rgb;
 
     let mut ring: Vec<(u8, u8, u8)> = Vec::new();
     let (x0, x1) = ((cx - 2 * r).max(0) as u32, ((cx + 2 * r).min(w as i64 - 1) as u32));
@@ -339,8 +360,8 @@ fn apply_spot_remove(img: &mut DynamicImage, x: u32, y: u32, radius: u32) {
             let dy = yy as i64 - cy;
             let d = ((dx * dx + dy * dy) as f64).sqrt();
             if d > r as f64 && d <= 2.0 * r as f64 {
-                let p = rgb.get_pixel(xx, yy);
-                ring.push((p[0], p[1], p[2]));
+                let o = yy as usize * stride + xx as usize * 3;
+                ring.push((raw[o], raw[o + 1], raw[o + 2]));
             }
         }
     }
@@ -365,7 +386,10 @@ fn apply_spot_remove(img: &mut DynamicImage, x: u32, y: u32, radius: u32) {
             let dx = xx as i64 - cx;
             let dy = yy as i64 - cy;
             if dx * dx + dy * dy <= r * r {
-                rgb.put_pixel(xx, yy, Rgb(fill));
+                let o = yy as usize * stride + xx as usize * 3;
+                raw[o] = fill[0];
+                raw[o + 1] = fill[1];
+                raw[o + 2] = fill[2];
             }
         }
     }
@@ -394,12 +418,22 @@ fn apply_gap_fill(img: &mut DynamicImage, x0: f32, y0: f32, x1: f32, y1: f32, di
         GapFillDir::FillLeft => (fx1 + 1).min(w - 1),
     };
     let mut rgba = img.to_rgba8();
+    let stride = rgba.width() as usize * 4;
     // サンプル列を先に取り出しておく（行の塗り順に依存しない）
-    let col: Vec<[u8; 4]> = (0..h).map(|y| rgba.get_pixel(src_x, y).0).collect();
+    let col: Vec<[u8; 4]> = {
+        let raw: &[u8] = &*rgba;
+        (0..h)
+            .map(|y| {
+                let o = y as usize * stride + src_x as usize * 4;
+                [raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]
+            })
+            .collect()
+    };
     let median5 = |mut v: [u8; 5]| {
         v.sort_unstable();
         v[2]
     };
+    let raw: &mut [u8] = &mut *rgba;
     for y in fy0..=fy1 {
         let mut cs = [[0u8; 5], [0u8; 5], [0u8; 5]];
         for (k, dy) in (-2i64..=2).enumerate() {
@@ -409,11 +443,13 @@ fn apply_gap_fill(img: &mut DynamicImage, x0: f32, y0: f32, x1: f32, y1: f32, di
             cs[2][k] = col[yy][2];
         }
         let fill = [median5(cs[0]), median5(cs[1]), median5(cs[2])];
-        for x in fx0..=fx1 {
-            let p = rgba.get_pixel_mut(x, y);
-            p[0] = fill[0];
-            p[1] = fill[1];
-            p[2] = fill[2];
+        // 帯の行を一括で塗る（アルファは変化しない）
+        let o = y as usize * stride + fx0 as usize * 4;
+        for (k, x) in (fx0..=fx1).enumerate() {
+            let o = o + k * 4;
+            raw[o] = fill[0];
+            raw[o + 1] = fill[1];
+            raw[o + 2] = fill[2];
         }
     }
     *img = DynamicImage::ImageRgba8(rgba);
