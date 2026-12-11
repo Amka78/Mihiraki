@@ -42,10 +42,24 @@ const ACCENT: u32 = 0x4f9cf9;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
-    /// 見開き: 2 ページを左右に並べて表示
+    /// 見開き: 2 ページを左右に並べて表示（既定）。
+    /// ページごとの単独表示フラグ（S キー）は引き続き有効。
     Spread,
-    /// 単ページ表示
-    Single,
+    /// 全ページ単独表示
+    AllSingle,
+    /// 先頭ページのみ単独、以降をすべて見開き（表紙 1 枚差しの定番レイアウト）。
+    /// 2 ページ目以降の単独表示フラグは引き続き有効。
+    CoverSingle,
+}
+
+impl ViewMode {
+    fn label(self) -> &'static str {
+        match self {
+            ViewMode::Spread => "見開き",
+            ViewMode::AllSingle => "全単独",
+            ViewMode::CoverSingle => "表紙のみ単独",
+        }
+    }
 }
 
 /// 選択中の編集ツール
@@ -445,16 +459,25 @@ impl SpreadWindow {
         self.book.page_count()
     }
 
+    /// ページ index を単独スロットとして扱うか。
+    /// 全体設定（表示モード）とページごとの単独表示フラグ（S キー）で決まる。
+    fn is_single_slot(&self, i: usize) -> bool {
+        self.book.pages()[i].is_single_display()
+            || match self.mode {
+                ViewMode::AllSingle => true,
+                ViewMode::CoverSingle => i == 0,
+                ViewMode::Spread => false,
+            }
+    }
+
     /// 表示スロット列。見開きでは単独指定ページを 1 頁スロット、他を 2 頁スロットに分割する
-    /// （単ページモードでは各ページが 1 頁スロット）。ページ index の並びで返す。
+    /// （全単独・表紙のみ単独は全体設定で決まる）。ページ index の並びで返す。
     fn slots(&self) -> Vec<Vec<usize>> {
         let n = self.page_count();
         let mut slots = Vec::new();
         let mut i = 0;
         while i < n {
-            if matches!(self.mode, ViewMode::Single)
-                || self.book.pages()[i].is_single_display()
-            {
+            if self.is_single_slot(i) {
                 slots.push(vec![i]);
                 i += 1;
             } else {
@@ -627,22 +650,29 @@ impl SpreadWindow {
         self.scroll_y = 0.0;
     }
 
-    fn toggle_mode(&mut self) {
+    /// 表示レイアウト（見開き / 全単独 / 表紙のみ単独）を切り替える。
+    /// 全単独では「左」「右」の概念が無いため適用範囲を表示中へ戻し、
+    /// 表示中のページを維持するよう新しいスロット列の該当スロットへ移動する。
+    fn apply_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
         let anchor = self.current_slot().first().copied().unwrap_or(0);
-        self.mode = match self.mode {
-            ViewMode::Spread => ViewMode::Single,
-            ViewMode::Single => ViewMode::Spread,
-        };
-        // 単ページ表示では左右の概念が無いため、適用範囲を表示中へ戻す
-        if matches!(self.mode, ViewMode::Single)
+        self.mode = mode;
+        if matches!(self.mode, ViewMode::AllSingle)
             && matches!(self.scope, ApplyScope::Left | ApplyScope::Right)
         {
             self.scope = ApplyScope::Visible;
         }
-        // 表示中のページを維持するよう、新しいスロット列の該当スロットへ移動する
         self.offset = self.slot_index_of(anchor);
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
+        self.status = Some(match mode {
+            ViewMode::Spread => "表示: 見開き".to_string(),
+            ViewMode::AllSingle => "表示: 全ページ単独".to_string(),
+            ViewMode::CoverSingle => "表示: 表紙のみ単独（以降見開き）".to_string(),
+        });
+        cx.notify();
     }
 
     /// 現在の適用範囲のページ index 一覧
@@ -1881,9 +1911,12 @@ impl SpreadWindow {
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         if let Some(v) = view {
-            if v.mode == "Single" {
-                self.mode = ViewMode::Single;
-            }
+            // 旧 .miho の "Single" は互換で「全ページ単独」へ読み替える
+            self.mode = match v.mode.as_str() {
+                "AllSingle" | "Single" => ViewMode::AllSingle,
+                "CoverSingle" => ViewMode::CoverSingle,
+                _ => ViewMode::Spread,
+            };
             if v.fit == "ActualSize" {
                 self.fit_mode = ImageFitMode::ActualSize;
             }
@@ -1910,7 +1943,8 @@ impl SpreadWindow {
         let view = ViewState {
             mode: match self.mode {
                 ViewMode::Spread => "Spread".to_string(),
-                ViewMode::Single => "Single".to_string(),
+                ViewMode::AllSingle => "AllSingle".to_string(),
+                ViewMode::CoverSingle => "CoverSingle".to_string(),
             },
             offset: self.offset,
             fit: match self.fit_mode {
@@ -2042,12 +2076,17 @@ impl SpreadWindow {
         cx.notify();
     }
 
+    /// V キー: 表示レイアウトを 3 状態で循環する（見開き → 全単独 → 表紙のみ単独 → …）。
     fn toggle_view(&mut self, _: &ToggleView, _: &mut Window, cx: &mut Context<Self>) {
         if self.path_input_active {
             return;
         }
-        self.toggle_mode();
-        cx.notify();
+        let next = match self.mode {
+            ViewMode::Spread => ViewMode::AllSingle,
+            ViewMode::AllSingle => ViewMode::CoverSingle,
+            ViewMode::CoverSingle => ViewMode::Spread,
+        };
+        self.apply_view_mode(next, cx);
     }
 
     fn toggle_single_page(&mut self, _: &ToggleSingle, _: &mut Window, cx: &mut Context<Self>) {
@@ -2259,10 +2298,7 @@ impl Render for SpreadWindow {
                 SharedString::from(format!("p. {} / {}", slot[0] + 1, count))
             }
         };
-        let mode_label = match self.mode {
-            ViewMode::Spread => "見開き",
-            ViewMode::Single => "単ページ",
-        };
+        let mode = self.mode;
 
         div()
             .size_full()
@@ -2294,7 +2330,7 @@ impl Render for SpreadWindow {
                     this.handle_path_key(ev, cx);
                 }
             }))
-            .child(header(self.title.clone(), page_info, SharedString::from(mode_label), cx))
+            .child(header(self.title.clone(), page_info, mode, cx))
             .child(
                 div()
                     .flex()
@@ -2315,11 +2351,30 @@ impl Render for SpreadWindow {
     }
 }
 
-/// 上バー: タイトル | ページ情報・モード（+ 開く / 保存）
+/// 表示レイアウトの 3 択スイッチ（見開き / 全単独 / 表紙のみ単独）。
+/// ヘッダーのモード表示を兼ねており、選択中はアクセント色でハイライトする。
+fn view_mode_switch(mode: ViewMode, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(tool_button("mode-spread", "見開き", mode == ViewMode::Spread, cx, |this, _ev, _w, cx| {
+            this.apply_view_mode(ViewMode::Spread, cx);
+        }))
+        .child(tool_button("mode-all-single", "全単独", mode == ViewMode::AllSingle, cx, |this, _ev, _w, cx| {
+            this.apply_view_mode(ViewMode::AllSingle, cx);
+        }))
+        .child(tool_button("mode-cover-single", "表紙のみ単独", mode == ViewMode::CoverSingle, cx, |this, _ev, _w, cx| {
+            this.apply_view_mode(ViewMode::CoverSingle, cx);
+        }))
+}
+
+/// 上バー: タイトル | ページ情報・表示レイアウト（+ 開く / 保存）
 fn header(
     title: SharedString,
     page_info: SharedString,
-    mode_label: SharedString,
+    mode: ViewMode,
     cx: &mut Context<SpreadWindow>,
 ) -> impl IntoElement {
     div()
@@ -2348,7 +2403,7 @@ fn header(
                 .items_center()
                 .gap_3()
                 .child(div().text_sm().text_color(rgb(ACCENT)).child(page_info))
-                .child(div().text_xs().text_color(rgb(FG_DIM)).child(mode_label))
+                .child(view_mode_switch(mode, cx))
                 .child(div().w(px(6.0)))
                 .child(tool_button(
                     "open-btn",
@@ -2956,7 +3011,8 @@ fn param_value(text: String) -> impl IntoElement {
 /// 編集行: 適用範囲（左/右/表示中/全ページ、単ページ表示中は左/右を非表示）+ 凍結 / 凍結を戻す。
 /// 凍結は選択中の適用範囲に従う（実行中は無効化・進捗を右端に表示）。
 fn edit_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
-    let in_spread = matches!(this.mode, ViewMode::Spread);
+    // 「左」「右」の適用範囲は見開き系（見開き・表紙のみ単独）のときだけ意味を持つ
+    let in_spread = matches!(this.mode, ViewMode::Spread | ViewMode::CoverSingle);
     let mut row = div()
         .flex()
         .flex_row()
