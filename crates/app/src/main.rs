@@ -2883,8 +2883,6 @@ impl Render for SpreadWindow {
                 SharedString::from(format!("p. {} / {}", slot[0] + 1, count))
             }
         };
-        let mode = self.mode;
-        let flip_spread = self.flip_spread;
 
         div()
             .size_full()
@@ -2916,7 +2914,7 @@ impl Render for SpreadWindow {
                     this.handle_path_key(ev, cx);
                 }
             }))
-            .child(header(self.title.clone(), page_info, mode, flip_spread, cx))
+            .child(header(self.title.clone(), page_info, cx))
             .child(
                 div()
                     .flex()
@@ -2937,24 +2935,64 @@ impl Render for SpreadWindow {
     }
 }
 
-/// 表示レイアウトの 3 択スイッチ（見開き / 全単独 / 表紙のみ単独）+ 左右反転。
-/// ヘッダーのモード表示を兼ねており、選択中はアクセント色でハイライトする。
-fn view_mode_switch(mode: ViewMode, flip: bool, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+/// 右パネル用の表示セクション: モード切替（見開き / 全単独 / 表紙のみ単独）+ 左右反転。
+/// ヘッダーから移設（2026-12-11 ユーザー指示「ページ一覧の側に配置すべき」）。選択中は
+/// アクセント色でハイライトする。モードボタンはパネル幅（184px）に収めるため padding を詰める。
+fn view_mode_section(mode: ViewMode, flip: bool, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let mode_btn = |id: &'static str,
+                    label: &'static str,
+                    active: bool,
+                    target: ViewMode,
+                    cx: &mut Context<SpreadWindow>| {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .h(px(22.0))
+            .px_1()
+            .rounded_sm()
+            .bg(rgb(if active { ACCENT } else { BG_CANVAS }))
+            .text_xs()
+            .text_color(rgb(FG))
+            .on_click(cx.listener(move |this, _ev, _w, cx| {
+                this.apply_view_mode(target, cx);
+            }))
+            .child(label)
+    };
     div()
         .flex()
-        .flex_row()
-        .items_center()
+        .flex_col()
         .gap_1()
-        .child(tool_button("mode-spread", "見開き", mode == ViewMode::Spread, cx, |this, _ev, _w, cx| {
-            this.apply_view_mode(ViewMode::Spread, cx);
-        }))
-        .child(tool_button("mode-all-single", "全単独", mode == ViewMode::AllSingle, cx, |this, _ev, _w, cx| {
-            this.apply_view_mode(ViewMode::AllSingle, cx);
-        }))
-        .child(tool_button("mode-cover-single", "表紙のみ単独", mode == ViewMode::CoverSingle, cx, |this, _ev, _w, cx| {
-            this.apply_view_mode(ViewMode::CoverSingle, cx);
-        }))
-        .child(div().w(px(6.0)))
+        .px_2()
+        .pb_2()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .child(mode_btn(
+                    "mode-spread",
+                    "見開き",
+                    mode == ViewMode::Spread,
+                    ViewMode::Spread,
+                    cx,
+                ))
+                .child(mode_btn(
+                    "mode-all-single",
+                    "全単独",
+                    mode == ViewMode::AllSingle,
+                    ViewMode::AllSingle,
+                    cx,
+                ))
+                .child(mode_btn(
+                    "mode-cover-single",
+                    "表紙のみ",
+                    mode == ViewMode::CoverSingle,
+                    ViewMode::CoverSingle,
+                    cx,
+                )),
+        )
         .child(tool_button("flip-spread", "左右反転", flip, cx, |this, _ev, _w, cx| {
             // 表示位置だけを入れ替える（本のページ順は変えない）。現在ページを保持する
             let anchor = this.current_slot().first().copied().unwrap_or(0);
@@ -2969,12 +3007,11 @@ fn view_mode_switch(mode: ViewMode, flip: bool, cx: &mut Context<SpreadWindow>) 
         }))
 }
 
-/// 上バー: タイトル | ページ情報・表示レイアウト（+ 開く / 保存）
+/// 上バー: タイトル | ページ情報（+ 開く / 保存）。
+/// 表示モード切替・左右反転は右パネル（view_mode_section）へ移設。
 fn header(
     title: SharedString,
     page_info: SharedString,
-    mode: ViewMode,
-    flip_spread: bool,
     cx: &mut Context<SpreadWindow>,
 ) -> impl IntoElement {
     div()
@@ -3003,7 +3040,6 @@ fn header(
                 .items_center()
                 .gap_3()
                 .child(div().text_sm().text_color(rgb(ACCENT)).child(page_info))
-                .child(view_mode_switch(mode, flip_spread, cx))
                 .child(div().w(px(6.0)))
                 .child(tool_button(
                     "open-btn",
@@ -3529,6 +3565,16 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         .bg(rgb(BG_PANEL))
         .border_l_1()
         .border_color(rgb(0x000000))
+        .child(
+            div()
+                .px_2()
+                .pt_2()
+                .pb_1()
+                .text_xs()
+                .text_color(rgb(FG_DIM))
+                .child("表示"),
+        )
+        .child(view_mode_section(this.mode, this.flip_spread, cx))
         .child(
             div()
                 .px_2()
