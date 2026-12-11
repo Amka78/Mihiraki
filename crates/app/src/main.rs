@@ -1932,15 +1932,31 @@ impl SpreadWindow {
         }
     }
 
-    /// 「参照…」ボタン。OS のファイルダイアログを開き、選ばれたパスをパス入力欄へ入れる（確定は「開く」/エンター）。
-    /// ダイアログはプラットフォームのネイティブ実装（Windows: IFileOpenDialog 等）で非同期に表示される。
-    fn start_path_browse(&mut self, cx: &mut Context<SpreadWindow>) {
-        let options = PathPromptOptions {
+    /// ファイル選択用の OS ダイアログオプション（「参照…」）。
+    fn files_prompt() -> PathPromptOptions {
+        PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
             prompt: Some(SharedString::from("開く")),
-        };
+        }
+    }
+
+    /// フォルダ選択用の OS ダイアログオプション（「フォルダ参照…」）。
+    /// Windows の IFileOpenDialog はファイルとフォルダを同一ダイアログで選べないため分ける。
+    fn folders_prompt() -> PathPromptOptions {
+        PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("フォルダを開く")),
+        }
+    }
+
+    /// 参照ボタン（ファイル / フォルダ）。OS のネイティブダイアログ（Windows: IFileOpenDialog）
+    /// を開き、選ばれたパスをパス入力欄へ入れる（確定は「開く」/エンター）。
+    /// ダイアログは非同期のため App::spawn + WeakEntity::update で反映する。
+    fn start_path_browse(&mut self, options: PathPromptOptions, cx: &mut Context<SpreadWindow>) {
         let this = cx.entity().downgrade();
         App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
             let picked = match cx.update(|app| app.prompt_for_paths(options)) {
@@ -3581,7 +3597,7 @@ fn open_dialog(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl 
         .flex_col()
         .gap_2()
         .p_3()
-        .w(px(520.0))
+        .w(px(680.0))
         .rounded_sm()
         .bg(rgb(BG_PANEL))
         .border_1()
@@ -3611,7 +3627,10 @@ fn open_dialog(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl 
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("パス"))
                 .child(path_field(this, cx))
                 .child(tool_button("open-browse", "参照…", false, cx, |this, _ev, _w, cx| {
-                    this.start_path_browse(cx);
+                    this.start_path_browse(SpreadWindow::files_prompt(), cx);
+                }))
+                .child(tool_button("open-browse-dir", "フォルダ参照…", false, cx, |this, _ev, _w, cx| {
+                    this.start_path_browse(SpreadWindow::folders_prompt(), cx);
                 }))
                 .child(tool_button("open-go", "開く", true, cx, |this, _ev, _w, cx| {
                     let p = PathBuf::from(this.path_input.trim());
