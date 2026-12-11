@@ -3101,7 +3101,9 @@ fn canvas(
     for (index, rect) in &tiles {
         let Some(id) = this.page_at(*index) else { continue };
         let Some(image) = this.page_image(id) else { continue };
-        row = row.child(page_tile(*index, rect.clone(), image));
+        row = row.child(page_tile(rect.clone(), image));
+        // ページ番号は画像の外側（タイルの直下）に表示する
+        row = row.child(page_number_badge(*index + 1, *rect));
     }
 
     // 隙間処理: ドラッグ中は半透明矩形、確定後は緑の閉じた輪郭（ページごとの帯）で表示する
@@ -3515,15 +3517,12 @@ fn push_interpolated(out: &mut Vec<(f32, f32)>, from: (f32, f32), to: (f32, f32)
 }
 
 /// 1 ページ分のタイル。矩形は canvas_tiles が算出した内容サイズ（共通スケール × ピクセル寸法）
-/// の通りに絶対配置し、画像はタイル全体に描画する。
-fn page_tile(
-    page_index: usize,
-    rect: Bounds<Pixels>,
-    image: Arc<RenderImage>,
-) -> impl IntoElement {
+/// の通りに絶対配置し、画像はタイル全体に描画する。ページ番号は画像の外側
+/// （page_number_badge）に表示するため、タイル自体には何も重ねない。
+fn page_tile(rect: Bounds<Pixels>, image: Arc<RenderImage>) -> impl IntoElement {
     let w = f32::from(rect.size.width);
     let h = f32::from(rect.size.height);
-    let tile = div()
+    div()
         .absolute()
         .left(px(f32::from(rect.origin.x)))
         .top(px(f32::from(rect.origin.y)))
@@ -3531,19 +3530,24 @@ fn page_tile(
         .h(px(h))
         .overflow_hidden()
         .child(img(image).w(px(w)).h(px(h)).object_fit(ObjectFit::Fill))
-        .child(
-            div()
-                .absolute()
-                .bottom(px(4.0))
-                .right(px(4.0))
-                .px_1_5()
-                .rounded_sm()
-                .bg(rgba(0x00000099))
-                .text_xs()
-                .text_color(rgb(0xffffff))
-                .child(format!("{}", page_index + 1)),
-        );
-    tile
+}
+
+/// ページ番号バッジ。画像の外側（タイルの直下・中央）に表示する。
+fn page_number_badge(page_no: usize, rect: Bounds<Pixels>) -> impl IntoElement {
+    div()
+        .absolute()
+        .left(px(f32::from(rect.origin.x) + f32::from(rect.size.width) / 2.0 - 11.0))
+        .top(px(f32::from(rect.origin.y) + f32::from(rect.size.height) + 4.0))
+        .w(px(22.0))
+        .h(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .bg(rgba(0x00000099))
+        .text_xs()
+        .text_color(rgb(0xffffff))
+        .child(format!("{}", page_no))
 }
 
 /// 枠内に収まる縦横比維持の表示サイズ（拡大はしない）
