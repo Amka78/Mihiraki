@@ -23,6 +23,7 @@ use model::export::{
     export_book_snapshot,
 };
 use model::load::{load_book_from, load_book_from_args};
+use model::deskew::{estimate_line_angle, straighten_degrees};
 use model::ops::{EditOp, GapFillDir};
 use model::project::{ViewState, is_project_file, load_project, save_project};
 use model::watermark::{WatermarkTemplate, estimate_template, mask_preview};
@@ -196,6 +197,25 @@ struct GapBand {
     dir: GapFillDir,
 }
 
+/// デスキュー: 角度の指定方法（手動ステッパー / 直線指定による自動検出）
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeskewMode {
+    Manual,
+    /// ページ上をドラッグした範囲内の直線を検出して角度を自動設定する
+    LineRect,
+}
+
+/// デスキュー: 直線指定で検出した直線（表示用）。正規化矩形と直線の角度（0..180、x 軸から時計回り）
+#[derive(Clone)]
+struct DeskewLine {
+    page: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    angle: f32,
+}
+
 /// 隙間処理: 確定済みの帯の一覧（1 ドラッグで左ページの右帯・右ページの左帯など複数になる）
 #[derive(Clone)]
 struct GapBands {
@@ -357,6 +377,10 @@ struct SpreadWindow {
     watermark_preview: Option<Arc<RenderImage>>,
     /// 隙間処理: 確定済みの帯（見開きの谷側）。「適用」で各ページへ push される
     gap_bands: Option<GapBands>,
+    /// デスキュー: 角度の指定方法
+    deskew_mode: DeskewMode,
+    /// デスキュー: 直線指定で検出した直線（表示用）
+    deskew_line: Option<DeskewLine>,
     /// クリックで選択中のページ index（単独表示・基準ページの切替対象）
     selected: Option<usize>,
     /// 画像の表示方法
@@ -463,6 +487,8 @@ impl SpreadWindow {
             watermark_strength: WM_STRENGTH_DEFAULT,
             watermark_preview: None,
             gap_bands: None,
+            deskew_mode: DeskewMode::Manual,
+            deskew_line: None,
             selected: None,
             fit_mode: ImageFitMode::FitWindow,
             fit_basis: None,
@@ -771,6 +797,10 @@ impl SpreadWindow {
         self.tool = tool;
         self.drag = None;
         self.freehand = None;
+        // デスキューの検出直線はツールを離れたら破棄する
+        if tool != Tool::Deskew {
+            self.deskew_line = None;
+        }
         // 基点色・範囲はセッション状態として保持する（ツールを離れても失わない）
         // リサイズは表示中ページの現在サイズを初期値にする（適用直前の実寸を基準に調整）
         if tool == Tool::Resize {
@@ -979,6 +1009,59 @@ impl SpreadWindow {
             "適用範囲に隙間の帯がありません（帯のあるページへ適用範囲を合わせてください）".to_string()
         });
         cx.notify();
+    }
+
+    /// デスキュー: 直線指定モードのドラッグ矩形をアンカーページの正規化座標へ変換し、
+    /// 範囲内の直線を検出して補正角度をパラメータへ反映する。検出した直線は緑で表示する。
+    fn finalize_deskew_line(&mut self, drag: DragState, window: &mut Window) {
+        let Some(id) = self.page_at(drag.page_index) else { return };
+        // アンカーページのタイル矩形（描画と同一の計算）。先に取っておく（render 借用と分離）
+        let mut hit = None;
+        for (index, r) in self.canvas_tiles(window) {
+            if index == drag.page_index {
+                hit = Some(r);
+                break;
+            }
+        }
+        let Some(rect) = hit else { return };
+        let (rx, ry) = (f32::from(rect.origin.x), f32::from(rect.origin.y));
+        let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height));
+        if rw <= 0.0 || rh <= 0.0 {
+            return;
+        }
+        let (dx0, dy0) = (f32::from(drag.start.x), f32::from(drag.start.y) - HEADER_H);
+        let (dx1, dy1) = (f32::from(drag.current.x), f32::from(drag.current.y) - HEADER_H);
+        let fx0 = ((dx0.min(dx1) - rx) / rw).clamp(0.0, 1.0);
+        let fy0 = ((dy0.min(dy1) - ry) / rh).clamp(0.0, 1.0);
+        let fx1 = ((dx0.max(dx1) - rx) / rw).clamp(0.0, 1.0);
+        let fy1 = ((dy0.max(dy1) - ry) / rh).clamp(0.0, 1.0);
+        let Some(img) = self.book.render_page(id) else { return };
+        if img.width() < 2 || img.height() < 2 {
+            return;
+        }
+        match estimate_line_angle(img, fx0, fy0, fx1, fy1) {
+            Some(angle) => {
+                let fix = straighten_degrees(angle);
+                self.deskew_line = Some(DeskewLine {
+                    page: drag.page_index,
+                    x0: fx0,
+                    y0: fy0,
+                    x1: fx1,
+                    y1: fy1,
+                    angle,
+                });
+                self.params.deskew_deg = fix;
+                self.status = Some(format!(
+                    "直線を検出: {angle:.1}° → 補正 {fix:.1}°。「適用」でページ全体を回転"
+                ));
+            }
+            None => {
+                self.status = Some(
+                    "直線を検出できませんでした。傾きのある直線を含む範囲をもう一度ドラッグしてください"
+                        .to_string(),
+                );
+            }
+        }
     }
 
     /// スポット除去: クリック位置を正規化し、**クリックしたページのみ**へ適用する
@@ -1594,6 +1677,21 @@ impl SpreadWindow {
                     cx.notify();
                 }
             }
+            // デスキュー: 直線指定モードのときだけドラッグで範囲を指定する
+            Tool::Deskew => {
+                if self.deskew_mode == DeskewMode::LineRect {
+                    if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                        // 新しい範囲を描き直すため、検出済みの直線を一旦消す
+                        self.deskew_line = None;
+                        self.drag = Some(DragState {
+                            page_index: index,
+                            start: ev.position,
+                            current: ev.position,
+                        });
+                        cx.notify();
+                    }
+                }
+            }
             Tool::Crop => {
                 if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
                     self.drag = Some(DragState {
@@ -1792,6 +1890,14 @@ impl SpreadWindow {
         if self.tool == Tool::GapFill {
             if let Some(drag) = self.drag.take() {
                 self.finalize_gap(drag, window);
+            }
+            cx.notify();
+            return;
+        }
+        // デスキュー: 直線指定モードのドラッグ確定で範囲内の直線を検出する
+        if self.tool == Tool::Deskew && self.deskew_mode == DeskewMode::LineRect {
+            if let Some(drag) = self.drag.take() {
+                self.finalize_deskew_line(drag, window);
             }
             cx.notify();
             return;
@@ -2036,6 +2142,8 @@ impl SpreadWindow {
         self.base_color = None;
         self.color_poly = None;
         self.gap_bands = None;
+        self.deskew_mode = DeskewMode::Manual;
+        self.deskew_line = None;
         self.color_mode = ColorToolMode::BaseColor;
         self.range_shape = RangeShape::Freehand;
         self.exclude_colors.clear();
@@ -2644,6 +2752,27 @@ fn canvas(
                     ];
                     row = row.child(poly_vertex_dots(&pts, COLOR_OK, 4.0, true));
                 }
+            }
+        }
+    }
+
+    // デスキュー: 直線指定モードのドラッグ中は半透明矩形、検出後は検出直線を緑で描画する
+    if this.tool == Tool::Deskew && this.deskew_mode == DeskewMode::LineRect {
+        if let Some(drag) = &this.drag {
+            row = row.child(crop_overlay(drag));
+        }
+        if let Some(l) = &this.deskew_line {
+            if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == l.page) {
+                let (rx, ry) = (f32::from(rect.origin.x), f32::from(rect.origin.y));
+                let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height));
+                let (cx_, cy_) = ((l.x0 + l.x1) / 2.0, (l.y0 + l.y1) / 2.0);
+                let half = ((l.x1 - l.x0).powi(2) + (l.y1 - l.y0).powi(2)).sqrt() / 2.0;
+                let t = l.angle.to_radians();
+                let pts = vec![
+                    (rx + (cx_ - half * t.cos()) * rw, ry + (cy_ - half * t.sin()) * rh),
+                    (rx + (cx_ + half * t.cos()) * rw, ry + (cy_ + half * t.sin()) * rh),
+                ];
+                row = row.child(poly_vertex_dots(&pts, COLOR_OK, 4.0, false));
             }
         }
     }
@@ -3436,12 +3565,53 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
     match this.tool {
         Tool::Deskew => {
             row = row
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("指定方法"))
+                .child(tool_button(
+                    "dk-mode-manual",
+                    "手動",
+                    this.deskew_mode == DeskewMode::Manual,
+                    cx,
+                    |this, _ev, _w, cx| {
+                        this.deskew_mode = DeskewMode::Manual;
+                        this.deskew_line = None;
+                        cx.notify();
+                    },
+                ))
+                .child(tool_button(
+                    "dk-mode-line",
+                    "直線を指定",
+                    this.deskew_mode == DeskewMode::LineRect,
+                    cx,
+                    |this, _ev, _w, cx| {
+                        this.deskew_mode = DeskewMode::LineRect;
+                        this.deskew_line = None;
+                        this.status = Some(
+                            "水平（または垂直）にしたい直線を含む範囲をページ上でドラッグしてください"
+                                .to_string(),
+                        );
+                        cx.notify();
+                    },
+                ))
+                .child(div().w(px(10.0)))
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("角度"))
                 .child(stepper("dk-m1", "−1°", ParamNudge::Deskew(-1.0), cx))
                 .child(stepper("dk-m01", "−0.1°", ParamNudge::Deskew(-0.1), cx))
                 .child(param_value(format!("{:.1}°", this.params.deskew_deg)))
                 .child(stepper("dk-p01", "+0.1°", ParamNudge::Deskew(0.1), cx))
-                .child(stepper("dk-p1", "+1°", ParamNudge::Deskew(1.0), cx));
+                .child(stepper("dk-p1", "+1°", ParamNudge::Deskew(1.0), cx))
+                .child(div().w(px(10.0)))
+                .child(match &this.deskew_line {
+                    Some(l) => div()
+                        .text_xs()
+                        .text_color(rgb(0x3fb950))
+                        .child(format!("検出: {:.1}°", l.angle))
+                        .into_any_element(),
+                    None => div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("未検出")
+                        .into_any_element(),
+                });
         }
         Tool::Level => {
             row = row
