@@ -1,4 +1,5 @@
 pub mod book;
+pub mod deskew;
 pub mod export;
 pub mod history;
 pub mod load;
