@@ -328,6 +328,8 @@ enum ParamNudge {
     ResizeW(i32),
     ResizeH(i32),
     WatermarkStrength(i8),
+    /// 地色統一: 適用率の増減（%）
+    PullStrength(i32),
 }
 
 // レイアウト定数。キャンバスのマウス座標計算と要素の高さで共用する。
@@ -350,8 +352,10 @@ const THUMB_MAX_H: u32 = 240;
 /// パネル内サムネイルの表示枠
 const THUMB_BOX_W: f32 = 44.0;
 const THUMB_BOX_H: f32 = 60.0;
-/// 地色統一: 1 クリック（適用・強める）あたりの引き寄せ強度
-const PULL_BASE_STEP: f32 = 0.25;
+/// 地色統一: 適用率の既定値（%）
+const PULL_STRENGTH_DEFAULT: i32 = 25;
+/// 地色統一: 適用率のステッパー刻み（%）
+const PULL_STRENGTH_STEP: i32 = 10;
 /// 地色統一: フリーハンド描画中に頂点を追加する間隔（px）
 const PULL_VERTEX_STEP: f32 = 4.0;
 /// 地色統一: これ以上動いたらクリックではなくドラッグ（範囲指定）とみなす距離（px）
@@ -411,8 +415,8 @@ struct SpreadWindow {
     range_shape: RangeShape,
     /// 地色統一: 除外色一覧（複数可。適用時に op へスナップショットされる）
     exclude_colors: Vec<[u8; 3]>,
-    /// 地色統一: 現在の範囲に適用した回数（新しく範囲を指定すると 0 に戻る）
-    color_applied: u32,
+    /// 地色統一: 事前設定する適用率（0..100%。「適用」でこの率を 1 回適用する）
+    pull_strength_pct: i32,
     /// 透かし除去: 作業モード（切り出し / サンプル追加）
     watermark_mode: WatermarkToolMode,
     /// 透かし除去: 切り出した範囲（正規化 x, y, w, h）
@@ -532,7 +536,7 @@ impl SpreadWindow {
             color_mode: ColorToolMode::BaseColor,
             range_shape: RangeShape::Freehand,
             exclude_colors: Vec::new(),
-            color_applied: 0,
+            pull_strength_pct: PULL_STRENGTH_DEFAULT,
             watermark_mode: WatermarkToolMode::Cutout,
             watermark_rect: None,
             watermark_crops: Vec::new(),
@@ -912,6 +916,9 @@ impl SpreadWindow {
                 self.watermark_strength = (self.watermark_strength + d as f32 * WM_STRENGTH_STEP)
                     .clamp(WM_STRENGTH_STEP, 1.0);
             }
+            ParamNudge::PullStrength(d) => {
+                self.pull_strength_pct = (self.pull_strength_pct + d).clamp(0, 100);
+            }
         }
     }
 
@@ -1183,17 +1190,15 @@ impl SpreadWindow {
         self.status = Some(format!("基点色を選択: #{r:02X}{g:02X}{b:02X}"));
     }
 
-    /// 範囲をページごとの正規化多角形として確定する（新しい範囲なので適用値は 0 へ）。
+    /// 範囲をページごとの正規化多角形として確定する（適用率は範囲を替えても保持される）。
     fn set_color_poly(&mut self, polys: Vec<(usize, Vec<(f32, f32)>)>, message: String) {
         self.color_poly = Some(ColorPoly { polys });
-        self.color_applied = 0;
         self.status = Some(message);
     }
 
     /// 範囲指定が無効だったことを知らせる（確定済みの囲いも消す）。
     fn invalid_color_poly(&mut self, message: impl Into<String>) {
         self.color_poly = None;
-        self.color_applied = 0;
         self.status = Some(message.into());
     }
 
@@ -1240,7 +1245,7 @@ impl SpreadWindow {
         };
         self.set_color_poly(
             polys,
-            format!("範囲を指定（{label}、緑の囲い）。「適用（強める）」で基点色へ近づけます"),
+            format!("範囲を指定（{label}、緑の囲い）。適用率を設定して「適用」で基点色へ近づけます"),
         );
     }
 
@@ -1289,7 +1294,7 @@ impl SpreadWindow {
                 .collect();
             self.set_color_poly(
                 vec![(idx0, poly)],
-                "円を指定（緑の囲い）。「適用（強める）」で基点色へ近づけます".to_string(),
+                "円を指定（緑の囲い）。適用率を設定して「適用」で基点色へ近づけます".to_string(),
             );
             return;
         }
@@ -1340,7 +1345,7 @@ impl SpreadWindow {
         };
         self.set_color_poly(
             polys,
-            format!("{label}を指定（緑の囲い）。「適用（強める）」で基点色へ近づけます"),
+            format!("{label}を指定（緑の囲い）。適用率を設定して「適用」で基点色へ近づけます"),
         );
     }
 
@@ -1388,8 +1393,8 @@ impl SpreadWindow {
         }
     }
 
-    /// 「適用（強める）」: 基点色 + 範囲で PullToBase を 1 ステップ適用する（強度 PULL_BASE_STEP）。
-    /// 押すたびに履歴へ 1 件追加され、範囲内の色が基点色へ収束する。
+    /// 地色統一: 事前設定した適用率（pull_strength_pct）で 1 回適用し、履歴へ 1 件追加する。
+    /// 押すたびに同じ適用率で収束する（設定率を変えずに複数回押すと累積で近づく）。
     /// 範囲はページごとのポリゴンに分割済みなので、各ページへ個別に適用する。
     /// 除外色は適用時点の一覧を op へスナップショットする（後から変えても適用済み履歴は変わらない）。
     fn apply_color_match(&mut self, cx: &mut Context<Self>) {
@@ -1403,6 +1408,12 @@ impl SpreadWindow {
             cx.notify();
             return;
         };
+        if self.pull_strength_pct <= 0 {
+            self.status = Some("適用率が 0% です。「適用率」の + で上げてください".to_string());
+            cx.notify();
+            return;
+        }
+        let strength = self.pull_strength_pct as f32 / 100.0;
         let mut applied = 0;
         let mut applied_pages = Vec::new();
         for (page_index, pts) in &poly.polys {
@@ -1412,7 +1423,7 @@ impl SpreadWindow {
                 EditOp::PullToBase {
                     base,
                     poly: pts.clone(),
-                    strength: PULL_BASE_STEP,
+                    strength,
                     exclude: self.exclude_colors.clone(),
                 },
             ) {
@@ -1433,13 +1444,9 @@ impl SpreadWindow {
             } else {
                 format!("p.{}", applied_pages[0] + 1)
             };
-            self.status = Some(format!("{pages_label}・地色統一を適用"));
+            self.status = Some(format!("{pages_label}・地色統一を適用（適用率 {}%）", self.pull_strength_pct));
         } else {
             self.status = Some("地色統一を適用できるページがありません".to_string());
-        }
-        // 現在の範囲への適用回数を数える（新しい範囲を指定すると 0 に戻る）
-        if applied > 0 {
-            self.color_applied += 1;
         }
         self.render_dims.clear();
         cx.notify();
@@ -2462,7 +2469,7 @@ impl SpreadWindow {
         self.color_mode = ColorToolMode::BaseColor;
         self.range_shape = RangeShape::Freehand;
         self.exclude_colors.clear();
-        self.color_applied = 0;
+        self.pull_strength_pct = PULL_STRENGTH_DEFAULT;
         self.watermark_mode = WatermarkToolMode::Cutout;
         self.watermark_rect = None;
         self.watermark_crops.clear();
@@ -4272,13 +4279,15 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                         }),
                 )
                 .child(div().w(px(12.0)))
-                .child(div().text_xs().text_color(rgb(FG_DIM)).child("適用値"))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("適用率"))
+                .child(stepper("cm-rate-m10", "−10%", ParamNudge::PullStrength(-10), cx))
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(FG))
-                        .child(format!("{}%", (this.color_applied * 25).min(100))),
+                        .child(format!("{}%", this.pull_strength_pct)),
                 )
+                .child(stepper("cm-rate-p10", "+10%", ParamNudge::PullStrength(10), cx))
                 .child(
                     div()
                         .text_xs()
@@ -4286,7 +4295,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                         .child(match this.color_mode {
                             ColorToolMode::BaseColor => "ページをクリックで基点色を選択".to_string(),
                             ColorToolMode::ExcludeColor => "クリックで除外色を追加（この色は引き寄せない）".to_string(),
-                            ColorToolMode::Range => "ページ上をドラッグで範囲指定".to_string(),
+                            ColorToolMode::Range => "範囲をドラッグ指定 → 適用率を設定して「適用」".to_string(),
                         }),
                 );
         }
@@ -4378,11 +4387,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
         Tool::Rotate => {}
     }
 
-    let apply_label = if this.tool == Tool::ColorMatch {
-        "適用（強める）"
-    } else {
-        "適用"
-    };
+    let apply_label = "適用";
     if matches!(
         this.tool,
         Tool::Deskew | Tool::Level | Tool::Denoise | Tool::Resize | Tool::ColorMatch
