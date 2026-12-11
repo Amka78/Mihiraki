@@ -25,6 +25,7 @@ use model::export::{
 use model::load::{load_book_from, load_book_from_args};
 use model::ops::EditOp;
 use model::project::{ViewState, is_project_file, load_project, save_project};
+use model::watermark::{WatermarkTemplate, estimate_template, mask_preview};
 use image::GenericImageView;
 
 actions!(
@@ -59,6 +60,8 @@ enum Tool {
     Resize,
     /// 地色統一: 基点色 + フリーハンド範囲内の色を基点色へ引き寄せる
     ColorMatch,
+    /// 透かし除去: 矩形切り出し → マスク推定 → 全ページ一括でインペイント
+    Watermark,
 }
 
 impl Tool {
@@ -72,6 +75,7 @@ impl Tool {
             Tool::SpotRemove => "スポット",
             Tool::Resize => "リサイズ",
             Tool::ColorMatch => "地色統一",
+            Tool::Watermark => "透かし",
         }
     }
 
@@ -91,6 +95,7 @@ impl Tool {
             Tool::SpotRemove => "tool-spot",
             Tool::Resize => "tool-resize",
             Tool::ColorMatch => "tool-color",
+            Tool::Watermark => "tool-watermark",
         }
     }
 }
@@ -204,6 +209,15 @@ enum ColorToolMode {
     Range,
 }
 
+/// 透かし除去の作業モード
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WatermarkToolMode {
+    /// ページ上を矩形ドラッグして透かしの範囲を切り出す（Crop と同じ操作感）
+    Cutout,
+    /// 切り出した矩形のまま別ページをクリックしてサンプル追加（再推定で精度を上げる）
+    Sample,
+}
+
 /// パラメータの増減指示
 #[derive(Clone, Copy)]
 enum ParamNudge {
@@ -214,6 +228,7 @@ enum ParamNudge {
     SpotRadius(i32),
     ResizeW(i32),
     ResizeH(i32),
+    WatermarkStrength(i8),
 }
 
 // レイアウト定数。キャンバスのマウス座標計算と要素の高さで共用する。
@@ -245,6 +260,10 @@ const PULL_MIN_DRAG: f32 = 6.0;
 const PULL_CLOSE_DIST: f32 = 12.0;
 /// 地色統一: 円の多角形近似の分割数
 const CIRCLE_SEGMENTS: u32 = 32;
+/// 透かし除去: 適用強度の初期値
+const WM_STRENGTH_DEFAULT: f32 = 1.0;
+/// 透かし除去: 適用強度の増減ステップ
+const WM_STRENGTH_STEP: f32 = 0.1;
 
 struct SpreadWindow {
     focus_handle: FocusHandle,
@@ -288,6 +307,18 @@ struct SpreadWindow {
     exclude_colors: Vec<[u8; 3]>,
     /// 地色統一: 現在の範囲に適用した回数（新しく範囲を指定すると 0 に戻る）
     color_applied: u32,
+    /// 透かし除去: 作業モード（切り出し / サンプル追加）
+    watermark_mode: WatermarkToolMode,
+    /// 透かし除去: 切り出した範囲（正規化 x, y, w, h）
+    watermark_rect: Option<(f32, f32, f32, f32)>,
+    /// 透かし除去: サンプルしたページ（ページ index → そのページの矩形切り出し）
+    watermark_crops: Vec<(usize, image::DynamicImage)>,
+    /// 透かし除去: 推定したテンプレート（確定後は緑の輪郭を描画）
+    watermark_template: Option<WatermarkTemplate>,
+    /// 透かし除去: 適用強度（0..1）
+    watermark_strength: f32,
+    /// 透かし除去: マスクのプレビュー画像（パラメータ行に表示）
+    watermark_preview: Option<Arc<RenderImage>>,
     /// クリックで選択中のページ index（単独表示・基準ページの切替対象）
     selected: Option<usize>,
     /// 画像の表示方法
@@ -387,6 +418,12 @@ impl SpreadWindow {
             range_shape: RangeShape::Freehand,
             exclude_colors: Vec::new(),
             color_applied: 0,
+            watermark_mode: WatermarkToolMode::Cutout,
+            watermark_rect: None,
+            watermark_crops: Vec::new(),
+            watermark_template: None,
+            watermark_strength: WM_STRENGTH_DEFAULT,
+            watermark_preview: None,
             selected: None,
             fit_mode: ImageFitMode::FitWindow,
             fit_basis: None,
@@ -721,6 +758,10 @@ impl SpreadWindow {
             }
             ParamNudge::ResizeH(d) => {
                 self.params.resize_h = (self.params.resize_h as i32 + d).clamp(1, 20000) as u32;
+            }
+            ParamNudge::WatermarkStrength(d) => {
+                self.watermark_strength = (self.watermark_strength + d as f32 * WM_STRENGTH_STEP)
+                    .clamp(WM_STRENGTH_STEP, 1.0);
             }
         }
     }
@@ -1080,6 +1121,158 @@ impl SpreadWindow {
         cx.notify();
     }
 
+    // ---- 透かし除去 ----
+
+    /// 現在の透かし矩形（正規化座標）でページ index の画像を切り出す。
+    /// 切り出しは表示中のレンダリング結果から取る（WYSIWYG）。
+    fn watermark_crop_from(&mut self, index: usize) -> Option<image::DynamicImage> {
+        let Some((rx, ry, rw, rh)) = self.watermark_rect else {
+            return None;
+        };
+        let Some(id) = self.page_at(index) else {
+            return None;
+        };
+        let (w, h) = self.page_render_dims(id);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let x0 = (rx * w as f32).round() as u32;
+        let y0 = (ry * h as f32).round() as u32;
+        let cw = ((rw * w as f32).round() as u32).min(w.saturating_sub(x0));
+        let ch = ((rh * h as f32).round() as u32).min(h.saturating_sub(y0));
+        if cw < 2 || ch < 2 {
+            return None;
+        }
+        let rendered = self.book.render_page(id)?;
+        Some(image::DynamicImage::ImageRgba8(
+            image::imageops::crop_imm(rendered, x0, y0, cw, ch).to_image(),
+        ))
+    }
+
+    /// 現在のサンプル列からマスクを推定し、テンプレートとプレビューを更新する。
+    fn estimate_watermark(&mut self) {
+        self.watermark_template = None;
+        self.watermark_preview = None;
+        let Some(rect) = self.watermark_rect else {
+            return;
+        };
+        if self.watermark_crops.is_empty() {
+            return;
+        }
+        let crops: Vec<image::DynamicImage> = self
+            .watermark_crops
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect();
+        if let Some(t) = estimate_template(&crops, rect.0, rect.1, rect.2, rect.3) {
+            let preview = image::DynamicImage::ImageRgb8(mask_preview(&t));
+            self.watermark_preview = Some(Arc::new(to_render_image(&preview)));
+            self.watermark_template = Some(t);
+        }
+    }
+
+    /// 「切り出し」のドラッグ確定: 正規化矩形をセットし、アンカーページを最初のサンプルにする。
+    fn finalize_watermark_cutout(&mut self, drag: DragState, window: &mut Window) {
+        let (Some((_, x0, y0)), Some((_, x1, y1))) = (
+            self.point_to_image(drag.start, window),
+            self.point_to_image(drag.current, window),
+        ) else {
+            self.status = Some("透かしの範囲はページ上で指定してください".to_string());
+            return;
+        };
+        if x0.abs_diff(x1) < 8 || y0.abs_diff(y1) < 8 {
+            self.status = Some("矩形が小さすぎます。もう一度ドラッグしてください".to_string());
+            return;
+        }
+        let Some(aid) = self.page_at(drag.page_index) else {
+            return;
+        };
+        let (aw, ah) = self.page_render_dims(aid);
+        let (fx0, fy0) = (
+            x0.min(x1) as f32 / aw.max(1) as f32,
+            y0.min(y1) as f32 / ah.max(1) as f32,
+        );
+        let (fx1, fy1) = (
+            x0.max(x1) as f32 / aw.max(1) as f32,
+            y0.max(y1) as f32 / ah.max(1) as f32,
+        );
+        self.watermark_rect = Some((fx0, fy0, fx1 - fx0, fy1 - fy0));
+        // アンカーページを最初のサンプルにする
+        self.watermark_crops.clear();
+        if let Some(crop) = self.watermark_crop_from(drag.page_index) {
+            self.watermark_crops.push((drag.page_index, crop));
+        }
+        self.estimate_watermark();
+        let n = self.watermark_crops.len();
+        let masks = self.watermark_template.as_ref().map(|t| t.masked).unwrap_or(0);
+        let hint = if self.watermark_template.is_some() {
+            "「除去を適用」で全ページに適用。別ページで「サンプル追加」すると精度が上がります"
+        } else {
+            "透かしらしい暗い領域がありません。範囲を変えるか、別ページでサンプル追加してください"
+        };
+        self.status = Some(format!(
+            "透かしを切り出し（{n} ページ・マスク {masks} セル）。{hint}"
+        ));
+    }
+
+    /// 「サンプル追加」のクリック: 既存矩形のまま別ページを同じ位置で切り出して再推定する。
+    fn sample_watermark_page(&mut self, index: usize) {
+        if self.watermark_rect.is_none() {
+            self.status = Some("先に「切り出し」で透かしの範囲を指定してください".to_string());
+            return;
+        }
+        let Some(crop) = self.watermark_crop_from(index) else {
+            self.status = Some(format!("p.{} からの切り出しに失敗しました", index + 1));
+            return;
+        };
+        // 同じページをクリックしたら置き換え、それ以外は追加
+        self.watermark_crops.retain(|(i, _)| *i != index);
+        self.watermark_crops.push((index, crop));
+        self.estimate_watermark();
+        let n = self.watermark_crops.len();
+        let hint = if self.watermark_template.is_some() {
+            format!("現在 {n} ページのサンプル（マスク {} セル）で再推定しました", self.watermark_template.as_ref().map(|t| t.masked).unwrap_or(0))
+        } else {
+            "透かしらしい暗い領域がありません。別ページのサンプルを追加してください".to_string()
+        };
+        self.status = Some(format!("p.{} をサンプル追加: {}", index + 1, hint));
+    }
+
+    /// 「除去を適用」: 全ページへ透かし除去 op を push する（適用は render 時遅延なので軽い）。
+    /// 透かしが写っていないページは適用時に自動で no-op になる。
+    fn apply_watermark(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.watermark_template else {
+            self.status = Some(
+                "先に「切り出し」で透かしの矩形を指定してください（マスクが推定できませんでした）"
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        if self.page_count() == 0 {
+            return;
+        }
+        let ids: Vec<PageId> = self.book.pages().iter().map(|p| p.id()).collect();
+        let op = EditOp::WatermarkRemove {
+            x: t.x,
+            y: t.y,
+            w: t.w,
+            h: t.h,
+            grid_w: t.grid_w,
+            grid_h: t.grid_h,
+            alpha: t.alpha.clone(),
+            strength: self.watermark_strength,
+        };
+        let applied = self.book.apply_op_to(&ids, op);
+        self.status = Some(format!(
+            "全ページ（{} 枚）に透かし除去を適用（強度 {:.0}%。透かしの無いページは自動でスキップ）",
+            applied,
+            self.watermark_strength * 100.0
+        ));
+        self.render_dims.clear();
+        cx.notify();
+    }
+
     /// 選択中ページの単独表示/見開きを切り替える。
     /// スロット分割が変わるため、表示中のページを維持するよう現在位置を再正規化する。
     fn toggle_single_selected(&mut self) {
@@ -1118,8 +1311,8 @@ impl SpreadWindow {
         TOOLBAR_R1_H
             + TOOLBAR_EDIT_H
             + TOOLBAR_EXPORT_H
-            // 地色統一は「範囲の形」行 + 状態行の 2 行、他は 1 行
-            + if self.tool == Tool::ColorMatch {
+            // 地色統一と透かし除去は 2 行構成（モード行 + 状態行）、他は 1 行
+            + if matches!(self.tool, Tool::ColorMatch | Tool::Watermark) {
                 TOOLBAR_PARAM_H * 2.0
             } else if self.tool.has_params() {
                 TOOLBAR_PARAM_H
@@ -1301,6 +1494,25 @@ impl SpreadWindow {
                     }
                 },
             },
+            // 透かし除去: 切り出しモードは矩形ドラッグ、サンプルモードはクリックで追加
+            Tool::Watermark => match self.watermark_mode {
+                WatermarkToolMode::Cutout => {
+                    if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                        self.drag = Some(DragState {
+                            page_index: index,
+                            start: ev.position,
+                            current: ev.position,
+                        });
+                        cx.notify();
+                    }
+                }
+                WatermarkToolMode::Sample => {
+                    if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                        self.sample_watermark_page(index);
+                        cx.notify();
+                    }
+                }
+            },
             _ => {}
         }
     }
@@ -1384,6 +1596,16 @@ impl SpreadWindow {
                         }
                     }
                 }
+            }
+            cx.notify();
+            return;
+        }
+        // 透かし除去（切り出しモード）: ドラッグ確定で正規化矩形 + テンプレート推定
+        if self.tool == Tool::Watermark {
+            if self.watermark_mode == WatermarkToolMode::Cutout
+                && let Some(drag) = self.drag.take()
+            {
+                self.finalize_watermark_cutout(drag, window);
             }
             cx.notify();
             return;
@@ -1631,6 +1853,12 @@ impl SpreadWindow {
         self.range_shape = RangeShape::Freehand;
         self.exclude_colors.clear();
         self.color_applied = 0;
+        self.watermark_mode = WatermarkToolMode::Cutout;
+        self.watermark_rect = None;
+        self.watermark_crops.clear();
+        self.watermark_template = None;
+        self.watermark_strength = WM_STRENGTH_DEFAULT;
+        self.watermark_preview = None;
         self.scope = ApplyScope::Visible;
         self.tool = Tool::Rotate;
         self.params = ParamState::default();
@@ -2253,6 +2481,33 @@ fn canvas(
         }
     }
 
+    // 透かし除去: 切り出し中は crop と同じ半透明の範囲、テンプレート確定後は
+    // 緑の輪郭（正規化矩形）を各表示ページに描く。
+    if this.tool == Tool::Watermark {
+        if this.watermark_mode == WatermarkToolMode::Cutout {
+            if let Some(drag) = &this.drag {
+                row = row.child(crop_overlay(drag));
+            }
+        }
+        if let Some(t) = &this.watermark_template {
+            for (_, rect) in &tiles {
+                let (rx, ry, rw, rh) = (
+                    f32::from(rect.origin.x),
+                    f32::from(rect.origin.y),
+                    f32::from(rect.size.width),
+                    f32::from(rect.size.height),
+                );
+                let pts = vec![
+                    (rx + t.x * rw, ry + t.y * rh),
+                    (rx + (t.x + t.w) * rw, ry + t.y * rh),
+                    (rx + (t.x + t.w) * rw, ry + (t.y + t.h) * rh),
+                    (rx + t.x * rw, ry + (t.y + t.h) * rh),
+                ];
+                row = row.child(poly_vertex_dots(&pts, COLOR_OK, 4.0, true));
+            }
+        }
+    }
+
     // スポット除去: 適用範囲（円）を表示する。
     // ホバー中は青い半透明の塗り（適用される場所）、適用済みは緑の輪郭（適用した場所）。
     const SPOT_HOVER_FILL: u32 = 0x4f9cf933;
@@ -2792,6 +3047,7 @@ fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         Tool::SpotRemove,
         Tool::Resize,
         Tool::ColorMatch,
+        Tool::Watermark,
     ] {
         group = group.child(tool_button(
             tool.id(),
@@ -2871,12 +3127,51 @@ fn color_shape_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> i
     row.into_any_element()
 }
 
+/// 透かし除去: モード（切り出し / サンプル追加）の選択行。
+fn watermark_mode_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let mode = this.watermark_mode;
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .h(px(TOOLBAR_PARAM_H))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("モード"))
+        .child(tool_button("wm-mode-cutout", "切り出し", mode == WatermarkToolMode::Cutout, cx, |this, _ev, _w, cx| {
+            this.watermark_mode = WatermarkToolMode::Cutout;
+            this.drag = None;
+            cx.notify();
+        }))
+        .child(tool_button("wm-mode-sample", "サンプル追加", mode == WatermarkToolMode::Sample, cx, |this, _ev, _w, cx| {
+            this.watermark_mode = WatermarkToolMode::Sample;
+            this.drag = None;
+            this.status = Some(
+                "別ページをクリックすると、切り出した矩形のままサンプルを追加して再推定します"
+                    .to_string(),
+            );
+            cx.notify();
+        }))
+        .child(div().w(px(10.0)))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(if this.watermark_template.is_some() { 0x3fb950 } else { FG_DIM }))
+                .child(match &this.watermark_template {
+                    Some(t) => format!("マスク: {} セル", t.masked),
+                    None => "未確定".to_string(),
+                }),
+        )
+}
+
 /// パラメータ行（ツール選択中のみ表示）。値調整と適用を行う。
 fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
-    // 地色統一は「範囲の形」行 + 状態行の 2 行構成
+    // 地色統一は「範囲の形」行 + 状態行、透かし除去は「モード」行 + 状態行の 2 行構成
     let mut bar = div().flex().flex_col();
     if this.tool == Tool::ColorMatch {
         bar = bar.child(color_shape_row(this, cx));
+    } else if this.tool == Tool::Watermark {
+        bar = bar.child(watermark_mode_row(this, cx));
     }
 
     let mut row = div()
@@ -3079,6 +3374,57 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                             ColorToolMode::BaseColor => "ページをクリックで基点色を選択".to_string(),
                             ColorToolMode::ExcludeColor => "クリックで除外色を追加（この色は引き寄せない）".to_string(),
                             ColorToolMode::Range => "ページ上をドラッグで範囲指定".to_string(),
+                        }),
+                );
+        }
+        Tool::Watermark => {
+            row = row
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("マスク"))
+                .child(match &this.watermark_preview {
+                    Some(p) => {
+                        let (iw, ih) = this
+                            .watermark_template
+                            .as_ref()
+                            .map(|t| (t.grid_w, t.grid_h))
+                            .unwrap_or((1, 1));
+                        let (tw, th) = fit_dims(iw, ih, 150.0, 28.0);
+                        div()
+                            .child(img(p.clone()).w(px(tw)).h(px(th)).object_fit(ObjectFit::Fill))
+                            .into_any_element()
+                    }
+                    None => div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("未指定")
+                        .into_any_element(),
+                })
+                .child(div().w(px(12.0)))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("適用強度"))
+                .child(stepper("wm-s-m10", "−10%", ParamNudge::WatermarkStrength(-1), cx))
+                .child(param_value(format!("{:.0}%", this.watermark_strength * 100.0)))
+                .child(stepper("wm-s-p10", "+10%", ParamNudge::WatermarkStrength(1), cx))
+                .child(tool_button("wm-apply", "除去を適用", true, cx, |this, _ev, _w, cx| {
+                    this.apply_watermark(cx);
+                }))
+                .child(div().w(px(8.0)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child(match this.watermark_mode {
+                            WatermarkToolMode::Cutout => {
+                                "ページ上をドラッグで透かしの範囲を切り出し".to_string()
+                            }
+                            WatermarkToolMode::Sample => {
+                                if this.watermark_rect.is_some() {
+                                    format!(
+                                        "{} ページのサンプル（クリックで追加・再推定）",
+                                        this.watermark_crops.len()
+                                    )
+                                } else {
+                                    "先に「切り出し」で範囲を指定".to_string()
+                                }
+                            }
                         }),
                 );
         }
