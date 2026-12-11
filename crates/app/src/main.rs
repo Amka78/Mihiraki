@@ -465,6 +465,9 @@ struct SpreadWindow {
     export_outcome: ExportOutcome,
     /// 凍結（履歴焼き込み）の状態表示
     freeze_state: FreezeState,
+    /// 一括適用（トリミング等）の実行中ジョブ。ops 適用は軽量（履歴追記）なので
+    /// メインスレッドでチャンク単位に適用し、実行中は画面ロック + ビジー表示を行う。
+    batch: Option<BatchJob>,
     /// 読み込み元ディレクトリ（書き出し先の基準）
     source_dir: Option<PathBuf>,
     /// 現在のプロジェクトファイル（.miho）。None なら未保存。
@@ -496,6 +499,20 @@ enum ExportOutcome {
 struct ExportProgress {
     done: usize,
     total: usize,
+}
+
+/// 一括適用の実行中ジョブ（ops は適用前に組み立て済みで、適用のみをチャンクで行う）。
+struct BatchJob {
+    /// ビジー表示用ラベル（例: トリミング・デスキュー 2.0°）
+    label: String,
+    /// 適用予定の ops（ページと対）
+    ops: Vec<(PageId, EditOp)>,
+    /// 次に適用する ops の位置
+    next: usize,
+    /// 適用済み数（進捗表示）
+    applied: usize,
+    /// 完了時のステータスメッセージ
+    done_message: String,
 }
 
 impl SpreadWindow {
@@ -576,6 +593,7 @@ impl SpreadWindow {
             export_image_format: ExportImageFormat::Jpeg,
             export_outcome: ExportOutcome::Idle,
             freeze_state: FreezeState::Idle,
+            batch: None,
             source_dir,
             current_project,
             open_panel: false,
@@ -920,6 +938,61 @@ impl SpreadWindow {
         n
     }
 
+    /// バックグラウンド/チャンク処理が実行中か。実行中は全面スクリム + 入力ガードで
+    /// 画面の操作を遮断し、ツールバーとスクリムに ⏳ ビジー表示を出す。
+    fn is_processing(&self) -> bool {
+        self.batch.is_some()
+            || matches!(self.freeze_state, FreezeState::Running(_))
+            || matches!(self.export_outcome, ExportOutcome::Running(_))
+    }
+
+    /// ビジー表示用の (ラベル, 完了数, 総数)。実行中でなければ None。
+    fn busy_info(&self) -> Option<(String, usize, usize)> {
+        if let Some(job) = &self.batch {
+            let total = job.ops.len();
+            return Some((format!("{}を適用", job.label), job.applied, total));
+        }
+        if let FreezeState::Running(p) = &self.freeze_state {
+            let p = p.lock().unwrap();
+            return Some(("凍結".to_string(), p.done, p.total));
+        }
+        if let ExportOutcome::Running(p) = &self.export_outcome {
+            let p = p.lock().unwrap();
+            return Some(("書き出し".to_string(), p.done, p.total));
+        }
+        None
+    }
+
+    /// 一括適用を開始する: 事前に組み立てた ops をチャンク単位で適用しながら進捗と
+    /// 画面ロックを出す。適用（履歴追記）自体は軽いのでメインスレッドで行い、
+    /// 重い再合成はフレーム側の差分レンダリングが担う。ops が空なら何もしない。
+    fn start_batch(
+        &mut self,
+        cx: &mut Context<Self>,
+        label: &str,
+        ops: Vec<(PageId, EditOp)>,
+        done_message: String,
+    ) {
+        // 実行中の再入は防ぐ（二重適用で履歴に同じ ops が 2 回入る事故の防止。
+        // 通常は全面スクリムが操作を遮断するが、防御としても確認する）
+        if self.batch.is_some() || ops.is_empty() {
+            return;
+        }
+        self.batch = Some(BatchJob {
+            label: label.to_string(),
+            ops,
+            next: 0,
+            applied: 0,
+            done_message,
+        });
+        cx.notify();
+        let this = cx.entity().downgrade();
+        App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
+            poll_batch_apply(this, cx).await
+        })
+        .detach();
+    }
+
     /// 適用範囲へ操作を一括適用（回転・デスキュー・レベル・ノイズ・地色統一用）
     fn apply_scoped(&mut self, op: EditOp) {
         let ids = self.scope_indices();
@@ -929,20 +1002,6 @@ impl SpreadWindow {
         let label = op.label();
         self.apply_to_pages(&ids, op);
         self.status = Some(format!("{}・{}を適用", self.scope_label(), label));
-    }
-
-    /// チェック ON ページへ操作を一括適用（右パネル「一括適用」ボタン用）。
-    fn apply_checked(&mut self, op: EditOp) {
-        let indices = self.checked_indices();
-        let label = op.label();
-        let n = self.apply_to_pages(&indices, op);
-        if n == 0 {
-            self.status = Some(
-                "チェックしたページがありません（右のページ一覧でチェックしてください）".to_string(),
-            );
-            return;
-        }
-        self.status = Some(format!("チェック {} ページ・{}を適用", n, label));
     }
 
     /// 「一括適用」ボタン: 現在選択中のツールの適用操作を、チェック ON ページへ適用する。
@@ -1087,8 +1146,14 @@ impl SpreadWindow {
     /// パラメータ行の「適用」: デスキュー・レベル・ノイズ・リサイズを適用範囲（表示中/左/右）へ適用する
     fn apply_param_tool(&mut self, cx: &mut Context<Self>) {
         let Some(op) = self.param_op() else { return };
-        self.apply_scoped(op);
-        cx.notify();
+        let indices = self.scope_indices();
+        let label = op.label();
+        let ops: Vec<(PageId, EditOp)> = indices
+            .iter()
+            .filter_map(|&i| self.page_at(i).map(|id| (id, op.clone())))
+            .collect();
+        let done_message = format!("{}・{}を適用", self.scope_label(), label);
+        self.start_batch(cx, &label, ops, done_message);
     }
 
     /// 一括適用: パラメータツールの現在値をチェック ON ページへ適用する
@@ -1098,24 +1163,33 @@ impl SpreadWindow {
             cx.notify();
             return;
         };
-        self.apply_checked(op);
-        cx.notify();
+        let indices = self.checked_indices();
+        if indices.is_empty() {
+            self.status = Some("チェックしたページがありません（右のページ一覧でチェックしてください）".to_string());
+            cx.notify();
+            return;
+        }
+        let label = op.label();
+        let ops: Vec<(PageId, EditOp)> = indices
+            .iter()
+            .filter_map(|&i| self.page_at(i).map(|id| (id, op.clone())))
+            .collect();
+        let n = ops.len();
+        let done_message = format!("チェック {n} ページ・{label}を適用");
+        self.start_batch(cx, &label, ops, done_message);
     }
 
-    /// 青枠をアンカーページの正規化矩形として、指定ページ index 群の各ページへ適用する。
-    /// 適用後は枠を破棄する。適用できたページ数を返す。
-    fn apply_crop_to(&mut self, indices: &[usize]) -> usize {
-        let Some(c) = self.crop else { return 0 };
-        let Some(aid) = self.page_at(c.page_index) else {
-            self.status = Some("枠のページが読み込めません".to_string());
-            return 0;
-        };
+    /// 青枠を対象ページ index 群の各ページの ops として組み立てる（適用はしない）。
+    /// 適用は `start_batch` で行う（フレームごとに進捗と画面ロックを出す）。
+    fn build_crop_ops(&mut self, indices: &[usize]) -> Option<Vec<(PageId, EditOp)>> {
+        let c = self.crop?;
+        let aid = self.page_at(c.page_index)?;
         let (aw, ah) = self.page_render_dims(aid);
         let fx0 = c.x0 as f32 / aw.max(1) as f32;
         let fy0 = c.y0 as f32 / ah.max(1) as f32;
         let fx1 = c.x1 as f32 / aw.max(1) as f32;
         let fy1 = c.y1 as f32 / ah.max(1) as f32;
-        let mut applied = 0;
+        let mut ops = Vec::new();
         for &i in indices {
             let Some(id) = self.page_at(i) else { continue };
             let (w, h) = self.page_render_dims(id);
@@ -1125,14 +1199,11 @@ impl SpreadWindow {
                 w: ((fx1 - fx0) * w as f32).max(1.0) as u32,
                 h: ((fy1 - fy0) * h as f32).max(1.0) as u32,
             };
-            if self.book.apply_op(id, op) {
-                applied += 1;
-            }
+            ops.push((id, op));
         }
         self.crop = None;
         self.crop_adjust = None;
-        self.render_dims.clear();
-        applied
+        Some(ops)
     }
 
     /// トリミング: 青枠を適用範囲（表示中/左/右）の各ページへ適用する。「適用」ボタンで呼ばれる。
@@ -1143,11 +1214,13 @@ impl SpreadWindow {
             return;
         }
         let indices = self.scope_indices();
-        let n = self.apply_crop_to(&indices);
-        if n > 0 {
-            self.status = Some(format!("{}・トリミングを適用", self.scope_label()));
-        }
-        cx.notify();
+        let Some(ops) = self.build_crop_ops(&indices) else {
+            self.status = Some("枠のページが読み込めません".to_string());
+            cx.notify();
+            return;
+        };
+        let done_message = format!("{}・トリミングを適用", self.scope_label());
+        self.start_batch(cx, "トリミング", ops, done_message);
     }
 
     /// 一括適用: 青枠をチェック ON ページへ適用する。
@@ -1163,11 +1236,14 @@ impl SpreadWindow {
             cx.notify();
             return;
         }
-        let n = self.apply_crop_to(&indices);
-        if n > 0 {
-            self.status = Some(format!("チェック {} ページ・トリミングを適用", n));
-        }
-        cx.notify();
+        let Some(ops) = self.build_crop_ops(&indices) else {
+            self.status = Some("枠のページが読み込めません".to_string());
+            cx.notify();
+            return;
+        };
+        let n = ops.len();
+        let done_message = format!("チェック {n} ページ・トリミングを適用");
+        self.start_batch(cx, "トリミング", ops, done_message);
     }
 
     /// 隙間処理: ドラッグ矩形を各ページのタイルと交差させて帯へ分割し、正規化して確定する。
@@ -1230,34 +1306,28 @@ impl SpreadWindow {
         ));
     }
 
-    /// 隙間処理: 確定済みの帯を、指定ページ index 群の各ページへ `EditOp::GapFill` として push する。
-    /// 色は適用時にそのページの端列から取るので、ページごとの地色に合わせて埋まる。
-    /// 適用できたページ数を返す。
-    fn apply_gap_to(&mut self, indices: &[usize]) -> usize {
-        let Some(g) = self.gap_bands.clone() else { return 0 };
-        if self.page_count() == 0 {
-            return 0;
-        }
-        let mut applied = 0;
+    /// 隙間処理: 確定済みの帯を、指定ページ index 群の各ページへの `EditOp::GapFill` の
+/// 列として組み立てる（適用はしない。`start_batch` でチャンク適用する）。
+/// 色は適用時にそのページの端列から取るので、ページごとの地色に合わせて埋まる。
+fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
+        let Some(g) = self.gap_bands.clone() else { return Vec::new() };
+        let mut ops = Vec::new();
         for band in &g.bands {
             for &p in indices {
                 let Some(id) = self.page_at(p) else { continue };
-                let op = EditOp::GapFill {
-                    x0: band.x0,
-                    y0: band.y0,
-                    x1: band.x1,
-                    y1: band.y1,
-                    dir: band.dir,
-                };
-                if self.book.apply_op(id, op) {
-                    applied += 1;
-                }
+                ops.push((
+                    id,
+                    EditOp::GapFill {
+                        x0: band.x0,
+                        y0: band.y0,
+                        x1: band.x1,
+                        y1: band.y1,
+                        dir: band.dir,
+                    },
+                ));
             }
         }
-        if applied > 0 {
-            self.render_dims.clear();
-        }
-        applied
+        ops
     }
 
     /// 隙間処理「適用」: 確定済みの帯を適用範囲（表示中/左/右）のページへ適用する。
@@ -1318,11 +1388,10 @@ impl SpreadWindow {
             cx.notify();
             return;
         }
-        let n = self.apply_gap_to(&indices);
-        if n > 0 {
-            self.status = Some(format!("チェック {} ページ・隙間埋めを適用", n));
-        }
-        cx.notify();
+        let ops = self.build_gap_ops(&indices);
+        let n = ops.len();
+        let done_message = format!("チェック {n} ページ・隙間埋めを適用");
+        self.start_batch(cx, "隙間埋め", ops, done_message);
     }
 
     /// デスキュー: 直線指定モードのドラッグ矩形をアンカーページの正規化座標へ変換し、
@@ -1708,12 +1777,12 @@ impl SpreadWindow {
             return;
         }
         let strength = self.pull_strength_pct as f32 / 100.0;
-        let mut applied = 0;
+        let mut ops = Vec::new();
         for &pageno in &indices {
             let Some(id) = self.page_at(pageno) else { continue };
             // チェックページごとに、確定済みの各範囲（全ページ分の多角形）を適用する
             for (_, pts) in &poly.polys {
-                if self.book.apply_op(
+                ops.push((
                     id,
                     EditOp::PullToBase {
                         base,
@@ -1721,24 +1790,20 @@ impl SpreadWindow {
                         strength,
                         exclude: self.exclude_colors.clone(),
                     },
-                ) {
-                    applied += 1;
-                }
+                ));
             }
         }
-        if applied > 0 {
-            self.render_dims.clear();
+        if ops.is_empty() {
+            self.status = Some("地色統一を適用できませんでした".to_string());
+            cx.notify();
+            return;
         }
-        self.status = Some(if applied > 0 {
-            format!(
-                "チェック {} ページ・地色統一を適用（適用率 {}%）",
-                self.checked_count(),
-                self.pull_strength_pct
-            )
-        } else {
-            "地色統一を適用できませんでした".to_string()
-        });
-        cx.notify();
+        let done_message = format!(
+            "チェック {} ページ・地色統一を適用（適用率 {}%）",
+            indices.len(),
+            self.pull_strength_pct
+        );
+        self.start_batch(cx, "地色統一", ops, done_message);
     }
 
     // ---- 透かし除去 ----
@@ -1890,14 +1955,13 @@ impl SpreadWindow {
             alpha: t.alpha.clone(),
             strength: self.watermark_strength,
         };
-        let applied = self.book.apply_op_to(&ids, op);
-        self.status = Some(format!(
-            "チェック {} ページに透かし除去を適用（強度 {:.0}%。透かしの無いページは自動でスキップ）",
-            applied,
+        let ops: Vec<(PageId, EditOp)> = ids.into_iter().map(|id| (id, op.clone())).collect();
+        let n = ops.len();
+        let done_message = format!(
+            "チェック {n} ページに透かし除去を適用（強度 {:.0}%。透かしの無いページは自動でスキップ）",
             self.watermark_strength * 100.0
-        ));
-        self.render_dims.clear();
-        cx.notify();
+        );
+        self.start_batch(cx, "透かし除去", ops, done_message);
     }
 
     /// 選択中ページの単独表示/見開きを切り替える。
@@ -2135,6 +2199,10 @@ impl SpreadWindow {
     }
 
     fn canvas_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // 処理中は全面スクリムが受け取るが、念のため二重にガードする
+        if self.is_processing() {
+            return;
+        }
         if self.page_count() == 0 {
             return;
         }
@@ -2319,6 +2387,10 @@ impl SpreadWindow {
     }
 
     fn canvas_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // 処理中は全面スクリムが受け取るが、念のため二重にガードする
+        if self.is_processing() {
+            return;
+        }
         // スポット除去: クリックしたら適用される範囲（半径 spot_radius の円）を
         // ホバー位置にプレビューする。ページ外では消す。
         if self.tool == Tool::SpotRemove {
@@ -2466,6 +2538,9 @@ impl SpreadWindow {
     /// ホイールスクロール: 実寸表示などでコンテンツがキャンバスより大きいときに、
     /// スクロールオフセットを動かす（収まっているときは canvas_tiles 側で 0 にクランプされる）。
     fn canvas_scroll_wheel(&mut self, ev: &ScrollWheelEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_processing() {
+            return;
+        }
         if self.page_count() == 0 {
             return;
         }
@@ -2476,6 +2551,10 @@ impl SpreadWindow {
     }
 
     fn canvas_mouse_up(&mut self, _ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // 処理中は全面スクリムが受け取るが、念のため二重にガードする
+        if self.is_processing() {
+            return;
+        }
         // 地色統一（範囲モード）: 形状に応じて範囲を確定する。小さすぎる指定は無効と知らせる
         if self.tool == Tool::ColorMatch {
             if self.color_mode == ColorToolMode::Range {
@@ -3028,7 +3107,7 @@ impl SpreadWindow {
     // パス入力中はキーバインドを無効化する（入力が優先）
 
     fn next_page(&mut self, _: &NextPage, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active {
+        if self.path_input_active || self.is_processing() {
             return;
         }
         self.next();
@@ -3036,7 +3115,7 @@ impl SpreadWindow {
     }
 
     fn prev_page(&mut self, _: &PrevPage, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active {
+        if self.path_input_active || self.is_processing() {
             return;
         }
         self.prev();
@@ -3045,7 +3124,7 @@ impl SpreadWindow {
 
     /// V キー: 表示レイアウトを 3 状態で循環する（見開き → 全単独 → 表紙のみ単独 → …）。
     fn toggle_view(&mut self, _: &ToggleView, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active {
+        if self.path_input_active || self.is_processing() {
             return;
         }
         let next = match self.mode {
@@ -3057,7 +3136,7 @@ impl SpreadWindow {
     }
 
     fn toggle_single_page(&mut self, _: &ToggleSingle, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active {
+        if self.path_input_active || self.is_processing() {
             return;
         }
         self.toggle_single_selected();
@@ -3065,7 +3144,7 @@ impl SpreadWindow {
     }
 
     fn toggle_fit_mode(&mut self, _: &ToggleFitMode, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active {
+        if self.path_input_active || self.is_processing() {
             return;
         }
         self.fit_mode = if self.fit_mode == ImageFitMode::FitWindow {
@@ -3081,7 +3160,7 @@ impl SpreadWindow {
     }
 
     fn rotate_right(&mut self, _: &RotateRight, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active {
+        if self.path_input_active || self.is_processing() {
             return;
         }
         self.apply_scoped(EditOp::Rotate { quarter_turns: 1 });
@@ -3089,7 +3168,7 @@ impl SpreadWindow {
     }
 
     fn rotate_left(&mut self, _: &RotateLeft, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active {
+        if self.path_input_active || self.is_processing() {
             return;
         }
         self.apply_scoped(EditOp::Rotate { quarter_turns: -1 });
@@ -3097,7 +3176,7 @@ impl SpreadWindow {
     }
 
     fn undo_page(&mut self, _: &UndoPage, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active {
+        if self.path_input_active || self.is_processing() {
             return;
         }
         self.undo_visible();
@@ -3105,7 +3184,7 @@ impl SpreadWindow {
     }
 
     fn redo_page(&mut self, _: &RedoPage, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active {
+        if self.path_input_active || self.is_processing() {
             return;
         }
         self.redo_visible();
@@ -3244,6 +3323,47 @@ async fn poll_freeze_apply(
     }
 }
 
+/// 一括適用の進行ループ（start_batch の続き）。
+/// 1 チャンク = BATCH_CHUNK ページ分の履歴追記（軽量）。フレームごとに差分再合成と
+/// 進捗描画が走るため UI は固まらず、実行中はビジー表示 + 画面ロックが続く。
+/// ウィンドウが閉じられたら中断する。
+const BATCH_CHUNK: usize = 4;
+
+async fn poll_batch_apply(this: gpui::WeakEntity<SpreadWindow>, cx: &mut gpui::AsyncApp) {
+    loop {
+        let finished = this
+            .update(&mut *cx, |this, cx| {
+                let Some(job) = this.batch.as_mut() else { return true };
+                let end = (job.next + BATCH_CHUNK).min(job.ops.len());
+                for (id, op) in job.ops[job.next..end].iter() {
+                    if this.book.apply_op(*id, op.clone()) {
+                        job.applied += 1;
+                    }
+                    // サイズが変わり得る操作（crop 等）のため、適用ページの寸法キャッシュを破棄
+                    // （次フレームで render キャッシュから安価に再取得される）
+                    this.render_dims.remove(id);
+                }
+                job.next = end;
+                if job.next < job.ops.len() {
+                    cx.notify();
+                    return false;
+                }
+                let done_message = std::mem::take(&mut job.done_message);
+                this.batch = None;
+                this.status = Some(done_message);
+                cx.notify();
+                true
+            })
+            .unwrap_or(true);
+        if finished {
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(40))
+            .await;
+    }
+}
+
 impl Focusable for SpreadWindow {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -3294,6 +3414,10 @@ impl Render for SpreadWindow {
             }))
             // 開くダイアログのパス入力（ダイアログ表示中のみ処理、キーバインドへの伝播も止める）
             .on_key_down(cx.listener(|this, ev, _w, cx| {
+                // 処理中はキー操作を一切受け付けない（ダイアログの状態も固定する）
+                if this.is_processing() {
+                    return;
+                }
                 if this.path_input_active || this.open_panel {
                     this.handle_path_key(ev, cx);
                 } else if this.export_panel && ev.keystroke.key.as_str() == "escape" {
@@ -3314,11 +3438,14 @@ impl Render for SpreadWindow {
             )
             .child(toolbar(self, cx))
             .child(footer())
-            // モーダル（開く / 書き出し）は最前面。通常時は空要素で描画コストを抑える
+            // モーダル（開く / 書き出し）は最前面。通常時は空要素で描画コストを抑える。
+            // 処理中（一括適用・凍結・書き出し）は全面スクリムで操作を遮断する。
             .child(if self.open_panel {
                 open_dialog(self, cx).into_any_element()
             } else if self.export_panel {
                 export_dialog(self, cx).into_any_element()
+            } else if self.is_processing() {
+                busy_scrim(self, cx).into_any_element()
             } else {
                 div().into_any_element()
             })
@@ -4165,7 +4292,7 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                 .px_2()
                 .pb_1()
                 // 一括適用: 現在選択中のツール操作をチェック ON ページへ適用する
-                .child(tool_button("bulk-apply", "一括適用", true, cx, |this, _ev, _w, cx| {
+                .child(tool_button("bulk-apply", busy_label(this, "一括適用"), true, cx, |this, _ev, _w, cx| {
                     this.bulk_apply(cx);
                 }))
                 .child(
@@ -4210,7 +4337,8 @@ fn footer() -> impl IntoElement {
 }
 
 /// ツールバーのボタン。active のときアクセント色でハイライトする。
-/// クリックを取るため状態付き（id 付き）要素にする。
+/// クリックを取るため状態付き（id 付き）要素にする。処理中はラベルを「処理中…」へ
+/// 差し替えられる（`busy_label`）。実行中は全面スクリムが操作を遮断するため押せない。
 fn tool_button(
     id: &'static str,
     label: &'static str,
@@ -4230,6 +4358,16 @@ fn tool_button(
         .text_color(rgb(FG))
         .on_click(cx.listener(handler))
         .child(label)
+}
+
+/// 処理中のボタン表記。全面ロック中はどのボタンも押せないため、
+/// 実行系ボタン（適用・一括適用・凍結・書き出し等）のラベルを「処理中…」へ変える。
+fn busy_label(this: &SpreadWindow, normal: &'static str) -> &'static str {
+    if this.is_processing() {
+        "処理中…"
+    } else {
+        normal
+    }
 }
 
 /// パラメータの -/+ ステッパー
@@ -4300,7 +4438,7 @@ fn edit_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Int
             cx.notify();
         }))
         .child(div().w(px(10.0)))
-        .child(tool_button("freeze", "凍結", false, cx, |this, _ev, _w, cx| {
+        .child(tool_button("freeze", busy_label(this, "凍結"), false, cx, |this, _ev, _w, cx| {
             this.do_freeze(cx);
             cx.notify();
         }))
@@ -4680,7 +4818,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     .child("画像をクリック → 青枠の辺・角をドラッグで調整")
                     .child(tool_button(
                         "crop-apply",
-                        "適用",
+                        busy_label(this, "適用"),
                         this.crop.is_some(),
                         cx,
                         |this, _ev, _w, cx| {
@@ -4890,7 +5028,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 .child(stepper("wm-s-m10", "−10%", ParamNudge::WatermarkStrength(-1), cx))
                 .child(param_value(format!("{:.0}%", this.watermark_strength * 100.0)))
                 .child(stepper("wm-s-p10", "+10%", ParamNudge::WatermarkStrength(1), cx))
-                .child(tool_button("wm-apply", "除去を適用", true, cx, |this, _ev, _w, cx| {
+                .child(tool_button("wm-apply", busy_label(this, "除去を適用"), true, cx, |this, _ev, _w, cx| {
                     this.apply_watermark(cx);
                 }))
                 .child(div().w(px(8.0)))
@@ -4936,7 +5074,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 .child(div().w(px(10.0)))
                 .child(tool_button(
                     "gap-apply",
-                    "適用",
+                    busy_label(this, "適用"),
                     this.gap_bands.is_some(),
                     cx,
                     |this, _ev, _w, cx| {
@@ -4995,7 +5133,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
         Tool::Deskew | Tool::Level | Tool::Denoise | Tool::Resize | Tool::ColorMatch
     ) {
         row = row.child(
-            tool_button("apply", apply_label, true, cx, |this, _ev, _w, cx| {
+            tool_button("apply", busy_label(this, apply_label), true, cx, |this, _ev, _w, cx| {
                 if this.tool == Tool::ColorMatch {
                     this.apply_color_match(cx);
                 } else {
@@ -5005,7 +5143,16 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
         );
     }
     row = row.child(div().flex_1());
-    if let Some(status) = &this.status {
+    // 処理中はステータス行へ ⏳ ビジー表示（進捗）を出し、通常の状態表示と差し替える
+    if let Some((label, done, total)) = this.busy_info() {
+        let pct = if total > 0 { done.saturating_mul(100) / total } else { 0 };
+        row = row.child(
+            div()
+                .text_xs()
+                .text_color(rgb(ACCENT))
+                .child(format!("⏳ {label}… {done}/{total} ({pct}%)")),
+        );
+    } else if let Some(status) = &this.status {
         row = row.child(div().text_xs().text_color(rgb(FG_DIM)).child(status.clone()));
     }
     bar.child(row).into_any_element()
@@ -5419,7 +5566,7 @@ fn export_dialog(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> imp
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(tool_button("do-export", "書き出し", true, cx, |this, _ev, _w, cx| {
+                .child(tool_button("do-export", busy_label(this, "書き出し"), true, cx, |this, _ev, _w, cx| {
                     this.do_export(cx);
                     cx.notify();
                 }))
@@ -5473,6 +5620,50 @@ fn export_dialog(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> imp
             cx.notify();
         }))
         .child(panel)
+}
+
+/// 処理中の全面スクリム: 画面全体の操作を遮断（occlude で背面へ伝播しない）し、
+/// 中央に ⏳ ビジー表示（ラベル + 進捗）を出す。指カーソル等もここで吸収される。
+fn busy_scrim(this: &SpreadWindow, _cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let (label, done, total) = this
+        .busy_info()
+        .unwrap_or_else(|| ("処理中".to_string(), 0, 0));
+    let pct = if total > 0 {
+        done.saturating_mul(100) / total
+    } else {
+        0
+    };
+    div()
+        .id("busy-scrim")
+        .occlude()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000088))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_2()
+                .p_3()
+                .rounded_sm()
+                .bg(rgb(BG_PANEL))
+                .border_1()
+                .border_color(rgb(0x000000))
+                .child(div().text_sm().text_color(rgb(ACCENT)).child("⏳"))
+                .child(div().text_sm().text_color(rgb(FG)).child(label))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child(format!("{done}/{total} ({pct}%)")),
+                ),
+        )
 }
 
 /// DynamicImage を GPUI の表示画像へ変換する（RenderImage は BGRA を期待）。
