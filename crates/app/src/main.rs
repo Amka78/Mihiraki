@@ -341,8 +341,6 @@ const TOOLBAR_R1_H: f32 = 34.0;
 const TOOLBAR_PARAM_H: f32 = 30.0;
 /// 編集行（適用範囲 + 凍結）の高さ
 const TOOLBAR_EDIT_H: f32 = 30.0;
-/// 書き出し行の高さ
-const TOOLBAR_EXPORT_H: f32 = 30.0;
 const CANVAS_PAD: f32 = 8.0;
 /// 見開き 2 ページ間の隙間（ユーザー要望で 0: 見開きは 2 枚を隣接表示する）
 const TILE_GAP: f32 = 0.0;
@@ -449,7 +447,7 @@ struct SpreadWindow {
     export_format: ExportFormat,
     /// 書き出しページ画像のエンコード形式
     export_image_format: ExportImageFormat,
-    /// 書き出し行の表示内容
+    /// 書き出しの進捗・結果（書き出しダイアログに表示）
     export_outcome: ExportOutcome,
     /// 凍結（履歴焼き込み）の状態表示
     freeze_state: FreezeState,
@@ -459,6 +457,8 @@ struct SpreadWindow {
     current_project: Option<PathBuf>,
     /// 「開く」パネル表示中か
     open_panel: bool,
+    /// 「書き出し」ダイアログ表示中か
+    export_panel: bool,
     /// 開くパネルのパス入力。true の間はキー入力がここへ流れる。
     path_input: String,
     path_input_active: bool,
@@ -559,6 +559,7 @@ impl SpreadWindow {
             source_dir,
             current_project,
             open_panel: false,
+            export_panel: false,
             path_input: String::new(),
             path_input_active: false,
             recent,
@@ -1643,7 +1644,6 @@ impl SpreadWindow {
     fn toolbar_height(&self) -> f32 {
         TOOLBAR_R1_H
             + TOOLBAR_EDIT_H
-            + TOOLBAR_EXPORT_H
             // 地色統一と透かし除去は 2 行構成（モード行 + 状態行）、他は 1 行
             + if matches!(self.tool, Tool::ColorMatch | Tool::Watermark) {
                 TOOLBAR_PARAM_H * 2.0
@@ -2269,7 +2269,7 @@ impl SpreadWindow {
 
     /// 「書き出し」ボタン。全ページを履歴適用済みの画像として書き出す。
     /// 本のスナップショット（元バイト列 + 編集履歴）を取ってバックグラウンドスレッドで
-    /// 処理するため、書き出し中も UI は操作できる（進捗は行右端に表示）。
+    /// 処理するため、書き出し中も UI は操作できる（進捗はダイアログに表示）。
     fn do_export(&mut self, cx: &mut Context<SpreadWindow>) {
         if matches!(self.export_outcome, ExportOutcome::Running(_)) {
             return;
@@ -2921,6 +2921,10 @@ impl Render for SpreadWindow {
             .on_key_down(cx.listener(|this, ev, _w, cx| {
                 if this.path_input_active || this.open_panel {
                     this.handle_path_key(ev, cx);
+                } else if this.export_panel && ev.keystroke.key.as_str() == "escape" {
+                    this.export_panel = false;
+                    cx.stop_propagation();
+                    cx.notify();
                 }
             }))
             .child(header(self.title.clone(), page_info, cx))
@@ -2935,9 +2939,11 @@ impl Render for SpreadWindow {
             )
             .child(toolbar(self, cx))
             .child(footer())
-            // 開くダイアログは最前面のモーダル（通常時は空要素で描画コストを抑える）
+            // モーダル（開く / 書き出し）は最前面。通常時は空要素で描画コストを抑える
             .child(if self.open_panel {
                 open_dialog(self, cx).into_any_element()
+            } else if self.export_panel {
+                export_dialog(self, cx).into_any_element()
             } else {
                 div().into_any_element()
             })
@@ -3016,7 +3022,7 @@ fn view_mode_section(mode: ViewMode, flip: bool, cx: &mut Context<SpreadWindow>)
         }))
 }
 
-/// 上バー: タイトル | ページ情報（+ 開く / 保存）。
+/// 上バー: タイトル | ページ情報（+ 開く / 保存 / 書き出し…）。
 /// 表示モード切替・左右反転は右パネル（view_mode_section）へ移設。
 fn header(
     title: SharedString,
@@ -3064,6 +3070,13 @@ fn header(
                 ))
                 .child(tool_button("save-btn", "保存", false, cx, |this, _ev, _w, cx| {
                     this.do_save();
+                    cx.notify();
+                }))
+                .child(tool_button("export-btn", "書き出し…", false, cx, |this, _ev, _w, cx| {
+                    this.export_panel = true;
+                    // 開くダイアログと同時に開かない
+                    this.open_panel = false;
+                    this.path_input_active = false;
                     cx.notify();
                 })),
         )
@@ -4504,7 +4517,7 @@ fn display_control(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> i
         .child(div().text_xs().text_color(rgb(FG_DIM)).child(basis_text))
 }
 
-/// 編集ツールバー: 表示・ツール・undo/redo（+ 編集行・パラメータ行・書き出し行）
+/// 編集ツールバー: 表示・ツール・undo/redo（+ 編集行・パラメータ行）
 fn toolbar(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     let mut bar = div()
         .flex()
@@ -4539,7 +4552,6 @@ fn toolbar(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Into
     if this.tool.has_params() {
         bar = bar.child(param_row(this, cx));
     }
-    bar = bar.child(export_row(this, cx));
     bar.into_any_element()
 }
 
@@ -4700,118 +4712,198 @@ fn path_field(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         })
 }
 
-/// 書き出し行: 形式（CBZ/EPUB）と画像形式（JPEG/PNG/WEBP）の選択 + 書き出し実行。
-/// 結果は行内右端に表示する（ツール選択に関係なく常に見える）。
-fn export_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
-    let mut row = div()
+/// 書き出しダイアログ（モーダル）: 全面スクリム + 中央パネル。
+/// 形式（CBZ/EPUB）と画像形式（JPEG/PNG/WEBP）を選んで「書き出し」で実行する。
+/// 実行中は進捗を表示し、形式の変更を無効化する（既存の Running ガード）。
+fn export_dialog(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let panel = div()
+        .id("export-dialog")
+        .occlude()
         .flex()
-        .flex_row()
-        .items_center()
+        .flex_col()
         .gap_2()
-        .px_3()
-        .h(px(TOOLBAR_EXPORT_H))
-        .child(div().text_xs().text_color(rgb(FG_DIM)).child("書き出し"))
-        .child(tool_button(
-            "export-cbz",
-            "CBZ",
-            this.export_format == ExportFormat::Cbz,
-            cx,
-            |this, _ev, _w, cx| {
-                if matches!(this.export_outcome, ExportOutcome::Running(_)) {
-                    return;
-                }
-                this.export_format = ExportFormat::Cbz;
-                this.export_outcome = ExportOutcome::Idle;
-                cx.notify();
-            },
-        ))
-        .child(tool_button(
-            "export-epub",
-            "EPUB",
-            this.export_format == ExportFormat::Epub,
-            cx,
-            |this, _ev, _w, cx| {
-                if matches!(this.export_outcome, ExportOutcome::Running(_)) {
-                    return;
-                }
-                this.export_format = ExportFormat::Epub;
-                this.export_outcome = ExportOutcome::Idle;
-                cx.notify();
-            },
-        ))
-        .child(div().w(px(10.0)))
-        .child(div().text_xs().text_color(rgb(FG_DIM)).child("画像"))
-        .child(tool_button("img-jpeg", "JPEG", this.export_image_format == ExportImageFormat::Jpeg, cx, |this, _ev, _w, cx| {
-            if matches!(this.export_outcome, ExportOutcome::Running(_)) {
-                return;
-            }
-            this.export_image_format = ExportImageFormat::Jpeg;
-            this.export_outcome = ExportOutcome::Idle;
-            cx.notify();
-        }))
-        .child(tool_button("img-png", "PNG", this.export_image_format == ExportImageFormat::Png, cx, |this, _ev, _w, cx| {
-            if matches!(this.export_outcome, ExportOutcome::Running(_)) {
-                return;
-            }
-            this.export_image_format = ExportImageFormat::Png;
-            this.export_outcome = ExportOutcome::Idle;
-            cx.notify();
-        }))
-        .child(tool_button("img-webp", "WEBP", this.export_image_format == ExportImageFormat::Webp, cx, |this, _ev, _w, cx| {
-            if matches!(this.export_outcome, ExportOutcome::Running(_)) {
-                return;
-            }
-            this.export_image_format = ExportImageFormat::Webp;
-            this.export_outcome = ExportOutcome::Idle;
-            cx.notify();
-        }))
-        .child(tool_button("do-export", "書き出し", true, cx, |this, _ev, _w, cx| {
-            this.do_export(cx);
-            cx.notify();
-        }));
-
-    // 出力先 / 結果の表示（長いパスは行内でクリップされる）
-    row = row.child(div().flex_1()).child(match &this.export_outcome {
-        ExportOutcome::Idle => this
-            .export_path()
-            .map(|p| {
-                div()
-                    .text_xs()
-                    .text_color(rgb(FG_DIM))
-                    .child(format!("→ {}", p.display()))
-                    .into_any_element()
-            })
-            .unwrap_or_else(|| {
-                div()
-                    .text_xs()
-                    .text_color(rgb(FG_DIM))
-                    .child("画像を読み込むと出力先を表示")
-                    .into_any_element()
-            }),
-        ExportOutcome::Running(progress) => {
-            let (done, total) = {
-                let p = progress.lock().unwrap();
-                (p.done, p.total)
-            };
-            let pct = if total > 0 { done.saturating_mul(100) / total } else { 0 };
+        .p_3()
+        .w(px(560.0))
+        .rounded_sm()
+        .bg(rgb(BG_PANEL))
+        .border_1()
+        .border_color(rgb(0x000000))
+        // タイトル行 + 閉じる
+        .child(
             div()
-                .text_xs()
-                .text_color(rgb(ACCENT))
-                .child(format!("書き出し中… {done}/{total} ({pct}%)"))
-                .into_any_element()
-        }
-        ExportOutcome::Ok(path) => div()
-            .text_xs()
-            .text_color(rgb(FG))
-            .child(format!("書き出しました: {path}"))
-            .into_any_element(),
-        ExportOutcome::Err(msg) => div()
-            .text_xs()
-            .text_color(rgb(0xff6b6b))
-            .child(msg.clone())
-            .into_any_element(),
-    });
-    row.into_any_element()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(div().text_sm().text_color(rgb(FG)).child("書き出し"))
+                .child(tool_button("export-cancel", "✕", false, cx, |this, _ev, _w, cx| {
+                    this.export_panel = false;
+                    cx.notify();
+                })),
+        )
+        // 形式（コンテナ）
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("形式"))
+                .child(tool_button(
+                    "export-cbz",
+                    "CBZ",
+                    this.export_format == ExportFormat::Cbz,
+                    cx,
+                    |this, _ev, _w, cx| {
+                        if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                            return;
+                        }
+                        this.export_format = ExportFormat::Cbz;
+                        this.export_outcome = ExportOutcome::Idle;
+                        cx.notify();
+                    },
+                ))
+                .child(tool_button(
+                    "export-epub",
+                    "EPUB",
+                    this.export_format == ExportFormat::Epub,
+                    cx,
+                    |this, _ev, _w, cx| {
+                        if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                            return;
+                        }
+                        this.export_format = ExportFormat::Epub;
+                        this.export_outcome = ExportOutcome::Idle;
+                        cx.notify();
+                    },
+                )),
+        )
+        // 画像形式
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("画像"))
+                .child(tool_button(
+                    "img-jpeg",
+                    "JPEG",
+                    this.export_image_format == ExportImageFormat::Jpeg,
+                    cx,
+                    |this, _ev, _w, cx| {
+                        if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                            return;
+                        }
+                        this.export_image_format = ExportImageFormat::Jpeg;
+                        this.export_outcome = ExportOutcome::Idle;
+                        cx.notify();
+                    },
+                ))
+                .child(tool_button(
+                    "img-png",
+                    "PNG",
+                    this.export_image_format == ExportImageFormat::Png,
+                    cx,
+                    |this, _ev, _w, cx| {
+                        if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                            return;
+                        }
+                        this.export_image_format = ExportImageFormat::Png;
+                        this.export_outcome = ExportOutcome::Idle;
+                        cx.notify();
+                    },
+                ))
+                .child(tool_button(
+                    "img-webp",
+                    "WEBP",
+                    this.export_image_format == ExportImageFormat::Webp,
+                    cx,
+                    |this, _ev, _w, cx| {
+                        if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                            return;
+                        }
+                        this.export_image_format = ExportImageFormat::Webp;
+                        this.export_outcome = ExportOutcome::Idle;
+                        cx.notify();
+                    },
+                )),
+        )
+        // 出力先（自動決定: 読み込み元の隣に <title>_mihiraki.cbz|.epub）
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("出力先"))
+                .child(div().flex_1().text_xs().text_color(rgb(FG_DIM)).child(
+                    this.export_path()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "画像を読み込むと出力先が決まります".to_string()),
+                )),
+        )
+        // 実行 / 進捗・結果
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(tool_button("do-export", "書き出し", true, cx, |this, _ev, _w, cx| {
+                    this.do_export(cx);
+                    cx.notify();
+                }))
+                .child(div().flex_1())
+                .child(match &this.export_outcome {
+                    ExportOutcome::Idle => div().into_any_element(),
+                    ExportOutcome::Running(progress) => {
+                        let (done, total) = {
+                            let p = progress.lock().unwrap();
+                            (p.done, p.total)
+                        };
+                        let pct = if total > 0 {
+                            done.saturating_mul(100) / total
+                        } else {
+                            0
+                        };
+                        div()
+                            .text_xs()
+                            .text_color(rgb(ACCENT))
+                            .child(format!("書き出し中… {done}/{total} ({pct}%)"))
+                            .into_any_element()
+                    }
+                    ExportOutcome::Ok(path) => div()
+                        .text_xs()
+                        .text_color(rgb(FG))
+                        .child(format!("書き出しました: {path}"))
+                        .into_any_element(),
+                    ExportOutcome::Err(msg) => div()
+                        .text_xs()
+                        .text_color(rgb(0xff6b6b))
+                        .child(msg.clone())
+                        .into_any_element(),
+                }),
+        );
+
+    // 全面スクリム: パネル外クリックで閉じる（開くダイアログと同じ流儀）。
+    // パネルは occlude なのでパネル内クリックはここまで伝播しない。
+    div()
+        .id("export-scrim")
+        .occlude()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000099))
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _w, cx| {
+            this.export_panel = false;
+            cx.notify();
+        }))
+        .child(panel)
 }
 
 /// DynamicImage を GPUI の表示画像へ変換する（RenderImage は BGRA を期待）。
