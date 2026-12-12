@@ -51,18 +51,101 @@ pub fn estimate_horiz_line_y(
     x1: f32,
     y1: f32,
 ) -> Option<f32> {
-    let ih = img.height();
-    let (small, _, py0, scale) = scaled_crop(img, x0, y0, x1, y1)?;
-    let (best_m, best_d, rmax) = hough_best_line(&small, true)?;
-    // 法線角度 θ の直線 r = x cosθ + y sinθ を矩形中心 x で解いて y を求める
-    let theta = (best_m as f32).to_radians();
-    let (sin, cos) = theta.sin_cos();
-    let r = best_d as f32 - rmax as f32;
-    let cx = small.width() as f32 / 2.0;
-    let y_small = (r - cx * cos) / sin;
-    let y_page = py0 as f32 + y_small * scale;
-    Some((y_page / ih as f32).clamp(0.0, 1.0))
+    // 矩形内で最も投票数の多い「線中心」を採用する
+    let candidates = horiz_line_candidates(img, x0, y0, x1, y1)?;
+    candidates
+        .into_iter()
+        .max_by(|a, b| a.1.cmp(&b.1))
+        .map(|(y, _)| y)
 }
+
+/// 縦位置整列: 基準線（ref_y）の近傍で水平線を探す探索帯の半分の幅（正規化）。
+/// ページ間の位置ずれが基準ページで指定した矩形の高さを超えていても検出できるように、
+/// 矩形の縦位置は使わず「ref_y ± この値」の帯で探す。
+pub const ALIGN_SEARCH_BAND: f32 = 0.1;
+
+/// 縦位置整列の対象ページ検出: x0..x1（正規化）と ref_y ± [`ALIGN_SEARCH_BAND`] の帯から、
+/// **ref_y に最も近い** ほぼ水平な直線の縦位置（画像全体の高さで正規化 0..1）を返す。
+///
+/// [`estimate_horiz_line_y`] が「矩形内の最強の線」を返すのに対し、こちらは
+/// 「基準線に一番近い線」を返す。ページ間の縦位置ずれが矩形の高さを超えていても
+/// 検出でき、帯内に複数の行がある場合も基準線に最も近い行（= 同じ論理行である
+/// 可能性が高い）を揃えられる。検出できないときは None。
+pub fn estimate_horiz_line_y_near(
+    img: &DynamicImage,
+    x0: f32,
+    x1: f32,
+    ref_y: f32,
+) -> Option<f32> {
+    let (y0b, y1b) = (
+        (ref_y - ALIGN_SEARCH_BAND).max(0.0),
+        (ref_y + ALIGN_SEARCH_BAND).min(1.0),
+    );
+    if y1b <= y0b {
+        return None;
+    }
+    let candidates = horiz_line_candidates(img, x0, y0b, x1, y1b)?;
+    candidates
+        .into_iter()
+        .min_by(|a, b| {
+            (a.0 - ref_y)
+                .abs()
+                .partial_cmp(&(b.0 - ref_y).abs())
+                .unwrap()
+        })
+        .map(|(y, _)| y)
+}
+
+/// 指定矩形（正規化座標）内のほぼ水平な直線の「線中心」候補を列挙する。
+///
+/// 各候補は (正規化縦位置 0..1, 投票数)。Canny+Hough のピークは 1 本の線の上下
+/// エッジに分かれるため、フル解像度で [`LINE_EDGE_MERGE_PX`] 以内の候補は
+/// 投票重み付き平均で 1 つの「線中心」へ併合する（線の太さ・エッジの広がりに
+/// 影響されず、実線の行間（通常 15px 以上）とは分離できる）。
+fn horiz_line_candidates(
+    img: &DynamicImage,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> Option<Vec<(f32, u32)>> {
+    let ih = img.height() as f32;
+    let (small, _, py0, scale) = scaled_crop(img, x0, y0, x1, y1)?;
+    let (peaks, rmax) = hough_horiz_peaks(&small)?;
+    let cx = small.width() as f32 / 2.0;
+    // 各ピークの正規化縦位置と投票数
+    let mut cands: Vec<(f32, u32)> = peaks
+        .iter()
+        .map(|(m, d, v)| {
+            let theta = (*m as f32).to_radians();
+            let (sin, cos) = theta.sin_cos();
+            let r = *d as f32 - rmax as f32;
+            let y_small = (r - cx * cos) / sin;
+            let y_page = ((py0 as f32 + y_small * scale) / ih as f32).clamp(0.0, 1.0);
+            (y_page, *v)
+        })
+        .collect();
+    // 同一の線の両エッジに分かれた候補を 1 つの線中心へ併合
+    cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let mut merged: Vec<(f32, u32)> = Vec::with_capacity(cands.len());
+    for (y, v) in cands {
+        if let Some((ly, lv)) = merged.last_mut() {
+            if (y - *ly) * ih <= LINE_EDGE_MERGE_PX {
+                let total = (*lv as u64) + (v as u64);
+                *ly = (*ly * *lv as f32 + y * v as f32) / total as f32;
+                *lv = total as u32;
+                continue;
+            }
+        }
+        merged.push((y, v));
+    }
+    Some(merged)
+}
+
+/// 直線の線中心候補の併合距離（フル解像度 px）。1 本の線の Canny 上下エッジが
+/// 分かれて検出されても線中心へまとめ、別々の行（通常 15px 以上離れている）は
+/// まとめないための閾値。
+const LINE_EDGE_MERGE_PX: f32 = 8.0;
 
 /// 正規化矩形を画像ピクセル座標へ変換して切り出し、最大辺まで縮小したグレースケール画像と
 /// （矩形左上のピクセル座標, 縮小率）を返す。範囲が小さすぎるときは None。
@@ -153,6 +236,74 @@ fn hough_best_line(gray: &GrayImage, horiz_only: bool) -> Option<(usize, u32, u3
         return None;
     }
     Some((best_m, best_d, rmax))
+}
+
+/// ほぼ水平（法線角度 75..=105° = 直線の向きが水平 ±15°）な直線のピークを
+/// Hough accumulator から列挙する。各ピークは (法線角度ビン, 距離ビン, 投票数)。
+///
+/// 同じ線が距離方向の隣接ビンに分かれたピークは、距離差 ≤ 2 かつ投票数の多い方へ
+/// 併合する（ぼやけ・線幅による二重カウントの防止）。戻り値は (ピーク列, rmax)。
+/// エッジ画素不足やピークが 1 つも無いときは None。
+fn hough_horiz_peaks(gray: &GrayImage) -> Option<(Vec<(usize, u32, u32)>, u32)> {
+    let edges = imageproc::edges::canny(gray, CANNY_LOW, CANNY_HIGH);
+    let (w, h) = edges.dimensions();
+    let rmax = ((w * w + h * h) as f64).sqrt() as u32;
+
+    let acc_w = 2 * rmax + 1;
+    let mut acc = vec![0u32; (acc_w * 180) as usize];
+    let mut edge_count = 0u32;
+    let lut: Vec<(f32, f32)> = (0..180)
+        .map(|deg| (deg as f32).to_radians())
+        .map(f32::sin_cos)
+        .collect();
+    for y in 0..h {
+        for x in 0..w {
+            if edges.get_pixel(x, y)[0] > 0 {
+                edge_count += 1;
+                for (m, &(s, c)) in lut.iter().enumerate() {
+                    let r = (x as f32) * c + (y as f32) * s;
+                    let d = r as i32 + rmax as i32;
+                    if d >= 0 && d <= 2 * rmax as i32 {
+                        acc[(d as usize) * 180 + m] += 1;
+                    }
+                }
+            }
+        }
+    }
+    if edge_count < MIN_EDGE_PIXELS {
+        return None;
+    }
+    let min_vote = (rmax as f32 * MIN_VOTE_FRACTION).max(1.0) as u32;
+
+    // d 方向のローカル最大をピークとする（等値は右側へ寄せて 1 ピークにする）
+    let mut peaks: Vec<(usize, u32, u32)> = Vec::new();
+    for m in 75..=105 {
+        for d in 1..acc_w - 1 {
+            let idx = (d as usize) * 180 + m;
+            let v = acc[idx];
+            if v >= acc[idx - 180] && v > acc[idx + 180] && v >= min_vote {
+                peaks.push((m, d, v));
+            }
+        }
+    }
+    if peaks.is_empty() {
+        return None;
+    }
+    // 距離方向の隣接ピーク（同じ線が広がったもの）を併合
+    peaks.sort_unstable_by_key(|&(m, d, _)| (m, d));
+    let mut merged: Vec<(usize, u32, u32)> = Vec::with_capacity(peaks.len());
+    for (m, d, v) in peaks {
+        if let Some(last) = merged.last_mut() {
+            if last.0 == m && (d as i64 - last.1 as i64).abs() <= 2 {
+                if v > last.2 {
+                    *last = (m, d, v);
+                }
+                continue;
+            }
+        }
+        merged.push((m, d, v));
+    }
+    Some((merged, rmax))
 }
 
 /// 直線の角度（0..180、x 軸から時計回り）を、最も近い方位（水平 0°/180° または
@@ -331,5 +482,76 @@ mod tests {
         crate::ops::EditOp::AlignShift { dy: ref_y - y }.apply(&mut page);
         let after = estimate_horiz_line_y(&page, 0.0, 0.0, 1.0, 1.0).unwrap();
         assert!((after - ref_y).abs() <= 0.01, "after {after} ref {ref_y}");
+    }
+
+    /// 診断: ページ高さが異なるケースでも「正規化縦位置」は基準へ揃う（データ上の仕様確認）。
+    /// 各ページの直線は ref_y（画像高さで正規化した割合）へ移動し、再検出も一致する。
+    #[test]
+    fn aligns_lines_across_different_page_heights() {
+        use image::{Rgb, RgbImage};
+        use imageproc::drawing::draw_line_segment_mut;
+        fn page(w: u32, h: u32, y: f32) -> DynamicImage {
+            let mut img = RgbImage::from_pixel(w, h, Rgb([255u8, 255, 255]));
+            draw_line_segment_mut(&mut img, (10.0, y), ((w - 10) as f32, y), Rgb([0u8, 0, 0]));
+            DynamicImage::ImageRgb8(img)
+        }
+        // 基準: 360 高、y=100 → ref_y = 100/360
+        let reference = page(500, 360, 100.0);
+        let ref_y = estimate_horiz_line_y(&reference, 0.0, 0.0, 1.0, 1.0).unwrap();
+        // 見開き想定: 高さの異なる 2 ページ（線は両方とも ref_y と同じ割合の位置 = すでに揃っている想定）
+        let pairs: [(u32, u32, f32); 3] = [
+            (500, 360, 100.0), // 同じ高さ・同じ線
+            (500, 330, 100.0 * 330.0 / 360.0), // 低いページ・同じ割合
+            (500, 400, 100.0 * 400.0 / 360.0), // 高いページ・同じ割合
+        ];
+        for (w, h, y_line) in pairs {
+            let y = estimate_horiz_line_y(&page(w, h, y_line), 0.0, 0.0, 1.0, 1.0).unwrap();
+            assert!(
+                (y - ref_y).abs() <= 0.01,
+                "page {w}x{h} line {y_line}: y={y} ref={ref_y}"
+            );
+        }
+        // 未調整のページ（線が ref_y より 30% 低い位置）をシフトすると再検出が ref_y に一致する
+        let mut target = page(500, 400, 100.0 / 360.0 * 400.0 + 120.0);
+        let y = estimate_horiz_line_y(&target, 0.0, 0.0, 1.0, 1.0).unwrap();
+        let dy = ref_y - y;
+        crate::ops::EditOp::AlignShift { dy }.apply(&mut target);
+        let after = estimate_horiz_line_y(&target, 0.0, 0.0, 1.0, 1.0).unwrap();
+        assert!((after - ref_y).abs() <= 0.01, "after {after} ref {ref_y}");
+    }
+
+    /// push 検出（estimate_horiz_line_y_near）: 矩形の縦位置に無くても ref_y の
+    /// 近傍（±10%）の帯にあれば検出でき、ref_y に最も近い線を返す。
+    #[test]
+    fn detects_line_near_ref_y_outside_original_rect() {
+        let img = panel_with_line(500, 360, (10.0, 140.0), (490.0, 140.0));
+        // 基準 y = 60/360 の帯（±10% = 0.0667..0.2667 → 24..96px）には線が無い。
+        // それでも「帯の外」の線は検出されない
+        let ref_y = 60.0 / 360.0;
+        assert!(estimate_horiz_line_y_near(&img, 0.0, 1.0, ref_y).is_none());
+        // 線が帯内（140/360 = 0.389、ref_y = 0.389 の近傍）なら検出される
+        let ref_y2 = 140.0 / 360.0;
+        let y = estimate_horiz_line_y_near(&img, 0.0, 1.0, ref_y2).unwrap();
+        assert!((y - ref_y2).abs() <= 0.01, "y={y}");
+        // 帯の端ぎりぎり（ref_y = 0.30、帯 0.20..0.40 = 72..144px → 140px の線は帯内）
+        let y = estimate_horiz_line_y_near(&img, 0.0, 1.0, 0.30).unwrap();
+        assert!((y - 140.0 / 360.0).abs() <= 0.01, "y={y}");
+    }
+
+    /// 帯内に複数の水平線があるとき、最強の線ではなく ref_y に最も近い線を選ぶ。
+    #[test]
+    fn picks_closest_of_multiple_lines_near_ref_y() {
+        // 2 本の線: y=100（目立つ罫線）と y=130。ref_y = 125/360 なら 130 の線を選ぶ
+        let mut img = ImageBuffer::from_pixel(500, 360, Rgb([255u8, 255, 255]));
+        draw_line_segment_mut(&mut img, (10.0, 100.0), (490.0, 100.0), Rgb([0u8, 0, 0]));
+        draw_line_segment_mut(&mut img, (10.0, 130.0), (490.0, 130.0), Rgb([0u8, 0, 0]));
+        let img = DynamicImage::ImageRgb8(img);
+        // 既存の「矩形内の最強線」は y=100 を返すが
+        let strongest = estimate_horiz_line_y(&img, 0.0, 0.2, 1.0, 0.5).unwrap();
+        assert!((strongest - 100.0 / 360.0).abs() <= 0.01, "strongest={strongest}");
+        // ref_y = 0.35 に近いのは 130/360 = 0.361 の線
+        let ref_y = 0.35;
+        let y = estimate_horiz_line_y_near(&img, 0.0, 1.0, ref_y).unwrap();
+        assert!((y - 130.0 / 360.0).abs() <= 0.01, "y={y}");
     }
 }

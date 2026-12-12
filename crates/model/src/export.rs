@@ -331,14 +331,18 @@ fn freeze_image_format(bytes: &[u8]) -> ExportImageFormat {
 /// （検出できない・すでに揃っている・デコード失敗のページは結果に含めない）。
 /// ページは互いに独立なので rayon で並列に計算する（進捗はチャンク単位で報告）。
 /// `progress(done, total)` の total は対象ページ数。
+/// 縦位置整列の一括適用: 対象ページそれぞれで基準線（x0..x1 の横範囲 + ref_y 近傍の帯）を
+/// 検出し、基準線との差 dy を返す。すでに揃っている（0.5px 未満）ページは含めない。
+/// 縦位置の探索は [`crate::deskew::estimate_horiz_line_y_near`]（ref_y ± 10% の帯・最寄りの線）を
+/// 使うため、ページ間の位置ずれが基準ページで指定した矩形の高さを超えていても検出できる。
 pub fn compute_align_shifts(
     snapshot: &BookSnapshot,
     targets: &[usize],
-    rect: (f32, f32, f32, f32),
+    x0: f32,
+    x1: f32,
     ref_y: f32,
     progress: &mut dyn FnMut(usize, usize),
 ) -> Vec<(usize, f32)> {
-    let (x0, y0, x1, y1) = rect;
     let total = targets.len();
     let chunk = chunk_size();
     let mut results = Vec::new();
@@ -349,7 +353,7 @@ pub fn compute_align_shifts(
             .filter_map(|&i| {
                 let snap = snapshot.pages.get(i)?;
                 let img = render_snapshot_page(snap).ok()?;
-                let y = crate::deskew::estimate_horiz_line_y(&img, x0, y0, x1, y1)?;
+                let y = crate::deskew::estimate_horiz_line_y_near(&img, x0, x1, ref_y)?;
                 let dy = ref_y - y;
                 if (dy * img.height() as f32).abs() < 0.5 {
                     return None;
@@ -1002,14 +1006,15 @@ mod tests {
         let ref_y = crate::deskew::estimate_horiz_line_y(&p0, 0.0, 0.0, 1.0, 1.0).unwrap();
         let mut book = Book::new("t");
         book.add_page(p0);
-        book.add_page(page_with_line(160.0));
+        book.add_page(page_with_line(120.0)); // ref(≈100) から 20px ずれ（ref の ±10% 帯内）
         book.add_page(page_img(500, 360, [255, 255, 255])); // 直線なし
         let snapshot = book.export_snapshot();
         let mut steps = Vec::new();
         let results = compute_align_shifts(
             &snapshot,
             &[0, 1, 2],
-            (0.0, 0.0, 1.0, 1.0),
+            0.0,
+            1.0,
             ref_y,
             &mut |done, total| steps.push((done, total)),
         );
@@ -1017,7 +1022,7 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, 1);
         assert!(
-            (results[0].1 - (-60.0 / 360.0)).abs() <= 0.01,
+            (results[0].1 - (-20.0 / 360.0)).abs() <= 0.01,
             "dy={}",
             results[0].1
         );
