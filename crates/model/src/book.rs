@@ -326,6 +326,45 @@ impl Book {
         self.pages.len()
     }
 
+    /// ページの並び順を `ids` の順序へ変更する（ドラッグ&ドロップ並べ替え用）。
+    /// `ids` が現在のページ集合と一致（順不同・重複なし）する場合のみ適用し、true を返す。
+    /// 一致しない・同じ順序の場合は何も変更せず false を返す。構造操作なので
+    /// undo 対象外（ページ挿入と同じ扱い）。履歴・凍結レイヤー・元バイト列は
+    /// ページに随伴して移動し、PageId キーのレンダリング/サムネイルキャッシュは無効化不要。
+    pub fn reorder_to(&mut self, ids: &[PageId]) -> bool {
+        if ids.len() != self.pages.len() {
+            return false;
+        }
+        if ids.iter().any(|id| !self.pages.iter().any(|p| p.id == *id)) {
+            return false;
+        }
+        // 多重集合の一致チェック（重複の検出も兼ねる）。ページ数が少ないので単純な走査で十分。
+        let mut remaining: Vec<PageId> = ids.to_vec();
+        for page in &self.pages {
+            let Some(pos) = remaining.iter().position(|id| *id == page.id) else {
+                return false;
+            };
+            remaining.remove(pos);
+        }
+        if !remaining.is_empty() {
+            return false;
+        }
+        if ids
+            .iter()
+            .zip(self.pages.iter())
+            .all(|(id, page)| *id == page.id)
+        {
+            return false;
+        }
+        let order: HashMap<PageId, usize> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i))
+            .collect();
+        self.pages.sort_by_key(|p| order[&p.id]);
+        true
+    }
+
     /// 単ページへの操作適用。
     pub fn apply_op(&mut self, id: PageId, op: EditOp) -> bool {
         match self.page_mut(id) {
@@ -697,6 +736,63 @@ mod tests {
         let img = book.render_page(id).unwrap();
         assert_eq!((img.width(), img.height()), (1, 1));
         assert_eq!(img.to_rgb8().get_pixel(0, 0), &image::Rgb([9, 9, 9]));
+    }
+
+    /// 並べ替え: 先頭→末尾 / 末尾→先頭 / 中間移動で順序が変わり、ページの中身・履歴は随伴する。
+    #[test]
+    fn reorder_moves_pages_and_keeps_contents() {
+        let mut book = Book::new("並べ替えテスト");
+        let a = book.add_page(page_img(3, 2, [255, 0, 0]));
+        let b = book.add_page(page_img(3, 2, [0, 255, 0]));
+        let c = book.add_page(page_img(3, 2, [0, 0, 255]));
+
+        let id_of = |book: &Book| -> Vec<PageId> { book.pages().iter().map(|p| p.id()).collect() };
+
+        // 先頭を末尾へ
+        assert!(book.reorder_to(&[b, c, a]));
+        assert_eq!(id_of(&book), vec![b, c, a]);
+        // 末尾を先頭へ
+        assert!(book.reorder_to(&[a, b, c]));
+        assert_eq!(id_of(&book), vec![a, b, c]);
+        // 中間（c を先頭へ）
+        assert!(book.reorder_to(&[c, a, b]));
+        assert_eq!(id_of(&book), vec![c, a, b]);
+
+        // 移動後もページの中身（元画像）はページに随伴している（先頭 = c = 青）
+        let first = book.render_page(book.pages()[0].id()).unwrap().to_rgb8();
+        assert_eq!(first.get_pixel(1, 1), &image::Rgb([0, 0, 255]));
+
+        // ページに随伴した編集履歴も並べ替え後もそのページに残る（undo できる）
+        book.apply_op(c, EditOp::Rotate { quarter_turns: 1 });
+        let rotated = book.render_page(c).unwrap();
+        assert_eq!((rotated.width(), rotated.height()), (2, 3));
+        assert!(book.undo(c));
+        let restored = book.render_page(c).unwrap();
+        assert_eq!((restored.width(), restored.height()), (3, 2));
+        // レンダリングキャッシュ（PageId キー）も並べ替え後もそのページに対して正しく効く
+        book.apply_op(c, EditOp::Rotate { quarter_turns: 1 });
+        let cached = book.render_page(c).unwrap();
+        assert_eq!((cached.width(), cached.height()), (2, 3));
+        assert_eq!(book.render_page(c).unwrap().width(), 2);
+    }
+
+    #[test]
+    fn reorder_rejects_invalid_and_noop_sequences() {
+        let mut book = Book::new("並べ替えテスト");
+        let a = book.add_page(page_img(2, 2, [255, 0, 0]));
+        let b = book.add_page(page_img(2, 2, [0, 255, 0]));
+        let other = PageId(999);
+
+        // 要素数不一致
+        assert!(!book.reorder_to(&[a]));
+        // 存在しない ID を含む
+        assert!(!book.reorder_to(&[a, other]));
+        // 重複（多重集合の不一致）
+        assert!(!book.reorder_to(&[a, a]));
+        // 同じ順序は no-op（false・順序も不変）
+        assert!(!book.reorder_to(&[a, b]));
+        let ids: Vec<PageId> = book.pages().iter().map(|p| p.id()).collect();
+        assert_eq!(ids, vec![a, b]);
     }
 
     /// 増分レンダリング: キャッシュ以降の新增分 ops だけを適用しても、
