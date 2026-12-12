@@ -3128,6 +3128,22 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         cx.notify();
     }
 
+    /// フィット縮小の基準ページを設定する（ページ一覧の右クリック コンテキストメニュー用）。
+    /// 同じページをもう一度選ぶと自動（縦最大）へ戻す（従来のツールバーボタンと同じ挙動）。
+    fn do_set_basis(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.ctx_menu = None;
+        if page >= self.page_count() {
+            return;
+        }
+        self.fit_basis = if self.fit_basis == Some(page) { None } else { Some(page) };
+        let label = match self.fit_basis {
+            Some(b) => format!("基準: p.{}", b + 1),
+            None => "基準: 自動（縦最大）".to_string(),
+        };
+        self.status = Some(format!("縮小基準を {} に設定", label));
+        cx.notify();
+    }
+
     // ---- 書き出し ----
 
     /// 既定の書き出し先。読み込み元ディレクトリの隣に <title>_mihiraki.cbz|.epub を置く。
@@ -4024,7 +4040,7 @@ impl Render for SpreadWindow {
                     }
                 }
             }))
-            .child(header(self.title.clone(), page_info, cx))
+            .child(header(self.title.clone(), page_info))
             .child(menu_bar(self, cx))
             .child(
                 div()
@@ -4131,12 +4147,11 @@ fn view_mode_section(mode: ViewMode, flip: bool, cx: &mut Context<SpreadWindow>)
         }))
 }
 
-/// 上バー: タイトル | ページ情報（+ 開く / 保存 / 書き出し…）。
-/// 表示モード切替・左右反転は右パネル（view_mode_section）へ移設。
+/// 上バー: タイトル（長いときは省略記号で切れる）| ページ情報。
+/// 開く / 保存 / 書き出しはファイルメニュー（Ctrl+O/S/E）から（2026-12-12 統合でボタン削除）。
 fn header(
     title: SharedString,
     page_info: SharedString,
-    cx: &mut Context<SpreadWindow>,
 ) -> impl IntoElement {
     div()
         .flex()
@@ -4148,13 +4163,23 @@ fn header(
         .bg(rgb(BG_PANEL))
         .border_b_1()
         .border_color(rgb(0x000000))
+        // 左グループは flex_1 + min_w_0 にしてタイトル長・窓幅の大小でも縮み、
+        // タイトルは省略記号（…）で切れる（右側のページ情報とかぶらない）
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(div().text_base().text_color(rgb(FG)).child(title))
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_base()
+                        .text_color(rgb(FG))
+                        .truncate()
+                        .child(title),
+                )
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("スキャン本 見開きエディタ")),
         )
         .child(
@@ -4163,31 +4188,7 @@ fn header(
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(div().text_sm().text_color(rgb(ACCENT)).child(page_info))
-                .child(div().w(px(6.0)))
-                .child(tool_button(
-                    "open-btn",
-                    "開く",
-                    false,
-                    cx,
-                    |this, _ev, _w, cx| {
-                        this.open_panel = !this.open_panel;
-                        // モーダルを開いたら即入力できるようパス欄をアクティブ化する
-                        this.path_input_active = this.open_panel;
-                        cx.notify();
-                    },
-                ))
-                .child(tool_button("save-btn", "保存", false, cx, |this, _ev, _w, cx| {
-                    this.do_save();
-                    cx.notify();
-                }))
-                .child(tool_button("export-btn", "書き出し…", false, cx, |this, _ev, _w, cx| {
-                    this.export_panel = true;
-                    // 開くダイアログと同時に開かない
-                    this.open_panel = false;
-                    this.path_input_active = false;
-                    cx.notify();
-                })),
+                .child(div().text_sm().text_color(rgb(ACCENT)).child(page_info)),
         )
 }
 
@@ -4368,10 +4369,11 @@ fn menu_separator() -> impl IntoElement {
     div().h(px(1.0)).my_1().mx_2().bg(rgb(0x000000))
 }
 
-/// ページ一覧の右クリック コンテキストメニュー（複製 / 削除）。
+/// ページ一覧の右クリック コンテキストメニュー（基準設定 / 複製 / 削除）。
 /// `deferred(anchored().position(カーソル位置))` で開く。
 fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     let page = this.ctx_menu.map(|m| m.page).unwrap_or(0);
+    let is_basis = this.fit_basis == Some(page);
     div()
         .occlude()
         .flex()
@@ -4383,6 +4385,16 @@ fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         .border_1()
         .border_color(rgb(0x000000))
         .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .child(menu_item(
+            "ctx-basis",
+            if is_basis { "このページを基準（解除）" } else { "このページを基準" },
+            "",
+            cx,
+            move |this, _w, cx| {
+                this.do_set_basis(page, cx);
+            },
+        ))
+        .child(menu_separator())
         .child(menu_item("ctx-dup", format!("複製（p.{}）", page + 1), "", cx, move |this, _w, cx| {
             this.do_duplicate(page, cx);
         }))
@@ -6221,7 +6233,8 @@ fn single_toggle_button(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>)
     })
 }
 
-/// 表示方法（フィット / 原寸）と縮小基準ページの指定コントロール
+/// 表示方法（フィット / 原寸）と縮小基準ページの状態表示。
+/// 基準ページの設定はページ一覧の右クリック コンテキストメニュー（「このページを基準」）から行う。
 fn display_control(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     let basis_text = match this.fit_basis {
         Some(b) => format!("基準: p.{}", b + 1),
@@ -6253,28 +6266,6 @@ fn display_control(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> i
                 this.fit_mode = ImageFitMode::ActualSize;
                 this.status = Some("表示: 原寸大（共通スケールなし）".to_string());
                 cx.notify();
-            },
-        ))
-        .child(tool_button(
-            "set-basis",
-            "このページを基準",
-            false,
-            cx,
-            |this, _ev, _w, cx| match this.selected {
-                Some(i) => {
-                    // 同じページをもう一度押すと自動（縦最大）へ戻す
-                    this.fit_basis = if this.fit_basis == Some(i) { None } else { Some(i) };
-                    let label = match this.fit_basis {
-                        Some(b) => format!("基準: p.{}", b + 1),
-                        None => "基準: 自動（縦最大）".to_string(),
-                    };
-                    this.status = Some(format!("縮小基準を {} に設定", label));
-                    cx.notify();
-                }
-                None => {
-                    this.status = Some("ページをクリックして選択してください".to_string());
-                    cx.notify();
-                }
             },
         ))
         .child(div().text_xs().text_color(rgb(FG_DIM)).child(basis_text))
