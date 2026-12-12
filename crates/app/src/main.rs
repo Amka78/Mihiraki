@@ -24,7 +24,7 @@ use model::export::{
     compute_align_shifts, compute_freeze, export_book_snapshot,
 };
 use model::load::{load_book_from, load_book_from_args};
-use model::deskew::{estimate_horiz_line_y, estimate_line_angle, straighten_degrees};
+use model::deskew::{estimate_horiz_line_y, estimate_horiz_line_y_near, estimate_line_angle, straighten_degrees};
 use model::ops::{EditOp, GapFillDir};
 use model::project::{ViewState, is_project_file, load_project, save_project};
 use model::watermark::{WatermarkTemplate, estimate_template, mask_preview};
@@ -1573,9 +1573,11 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         }
     }
 
-    /// 縦位置整列: 対象ページごとに同じ正規化範囲の水平線を検出し、基準線との差から
-    /// AlignShift op を組み立てる。(ops, 直線が検出できなかったページ数) を返す。
+    /// 縦位置整列: 対象ページごとに基準線と同じ横範囲・ref_y 近傍の帯の水平線を検出し、
+    /// 基準線との差から AlignShift op を組み立てる。(ops, 直線が検出できなかったページ数) を返す。
     /// すでに揃っているページ（シフト 0.5px 未満）は ops に含めない。
+    /// 検出は `estimate_horiz_line_y_near`（ref_y ± 10% の帯で最寄りの線）なので、
+    /// ページ間の位置ずれが基準ページで指定した矩形の高さを超えていても検出できる。
     /// 表示中ページの同期検出用（一括適用は compute_align_shifts をバックグラウンドで使う）。
     fn build_align_ops(&mut self, indices: &[usize]) -> (Vec<(PageId, EditOp)>, usize) {
         let Some(r) = self.align_ref.clone() else {
@@ -1589,7 +1591,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 undetected += 1;
                 continue;
             };
-            match estimate_horiz_line_y(img, r.x0, r.y0, r.x1, r.y1) {
+            match estimate_horiz_line_y_near(img, r.x0, r.x1, r.y) {
                 Some(y) => {
                     let dy = r.y - y;
                     if (dy * img.height() as f32).abs() >= 0.5 {
@@ -1663,14 +1665,14 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let (done_tx, done_rx) = mpsc::channel::<Vec<(usize, f32)>>();
         let progress2 = progress.clone();
         let targets2 = targets.clone();
-        let rect = (r.x0, r.y0, r.x1, r.y1);
-        let ref_y = r.y;
+        let (x0, x1, ref_y) = (r.x0, r.x1, r.y);
         cx.background_executor()
             .spawn(async move {
                 let shifts = compute_align_shifts(
                     &snapshot,
                     &targets2,
-                    rect,
+                    x0,
+                    x1,
                     ref_y,
                     &mut |done, total| {
                         *progress2.lock().unwrap() = ExportProgress { done, total };
