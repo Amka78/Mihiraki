@@ -302,6 +302,22 @@ impl Book {
         Some(id)
     }
 
+    /// index 位置（0..=ページ数）のページを複製して、その直後（index + 1）へ挿入する。
+    /// 元画像・編集履歴（undo 履歴）・単独表示フラグ・凍結レイヤー・元バイト列は
+    /// ページごとコピーされ、複製ページは元と同等に編集・undo できる。
+    /// 構造操作なので undo 対象外（ページ挿入と同じ扱い）。index が範囲外なら None。
+    pub fn duplicate_page(&mut self, index: usize) -> Option<PageId> {
+        if index >= self.pages.len() {
+            return None;
+        }
+        let id = PageId(self.next_page_id);
+        self.next_page_id += 1;
+        let mut page = self.pages[index].clone();
+        page.id = id;
+        self.pages.insert(index + 1, page);
+        Some(id)
+    }
+
     pub fn remove_page(&mut self, id: PageId) -> bool {
         let before = self.pages.len();
         self.pages.retain(|p| p.id != id);
@@ -793,6 +809,54 @@ mod tests {
         assert!(!book.reorder_to(&[a, b]));
         let ids: Vec<PageId> = book.pages().iter().map(|p| p.id()).collect();
         assert_eq!(ids, vec![a, b]);
+    }
+
+    /// 複製: 元ページの直後に挿入され、中身・履歴・単独表示フラグ・凍結レイヤーが
+    /// ページごとコピーされる。複製と元は独立して編集・undo できる。
+    #[test]
+    fn duplicate_inserts_after_original_with_full_content() {
+        let mut book = Book::new("複製テスト");
+        let a = book.add_page_with_bytes(page_img(3, 2, [10, 20, 30]), vec![1, 2, 3]);
+        let b = book.add_page(page_img(2, 2, [200, 200, 200]));
+        // 編集済みにする（履歴あり）
+        book.apply_op(a, EditOp::Rotate { quarter_turns: 1 });
+        book.page_mut(a).unwrap().set_single_display(true);
+
+        // 先頭ページ（index 1 = b の前）を複製 → b の直前にコピーが挿入される
+        let dup = book.duplicate_page(0).unwrap();
+        assert_ne!(dup, a);
+        let ids: Vec<PageId> = book.pages().iter().map(|p| p.id()).collect();
+        assert_eq!(ids, vec![a, dup, b]);
+
+        // 複製は元と同じ中身・履歴・単独表示フラグ・元バイト列を持つ
+        assert_eq!(book.pages()[1].render().width(), 2); // 回転後 3x2 → 2x3
+        assert_eq!(book.pages()[1].history().applied().len(), 1);
+        assert!(book.pages()[1].is_single_display());
+        assert_eq!(book.pages()[1].source_bytes().unwrap(), &[1, 2, 3]);
+
+        // 複製を undo しても元には影響しない（独立した履歴）
+        assert!(book.undo(dup));
+        assert_eq!(book.render_page(dup).unwrap().width(), 3);
+        assert_eq!(book.render_page(a).unwrap().width(), 2);
+        // 複製へさらに編集しても元は変わらない
+        book.apply_op(dup, EditOp::Rotate { quarter_turns: 1 });
+        let dup_rot = book.render_page(dup).unwrap();
+        assert_eq!((dup_rot.width(), dup_rot.height()), (2, 3)); // undo 後の 3x2 に回転 → 2x3
+        assert_eq!(book.render_page(a).unwrap().width(), 2);
+
+        // 末尾を複製すると末尾の次（最後）に挿入される
+        let dup2 = book.duplicate_page(book.page_count() - 1).unwrap();
+        let ids: Vec<PageId> = book.pages().iter().map(|p| p.id()).collect();
+        assert_eq!(*ids.last().unwrap(), dup2);
+    }
+
+    /// 複製: ページの前に挿入されるコピーの内容が正しいこと、範囲外は None。
+    #[test]
+    fn duplicate_rejects_out_of_range() {
+        let mut book = Book::new("複製テスト");
+        book.add_page(page_img(2, 2, [10, 20, 30]));
+        assert!(book.duplicate_page(1).is_none());
+        assert!(book.duplicate_page(2).is_none());
     }
 
     /// 増分レンダリング: キャッシュ以降の新增分 ops だけを適用しても、
