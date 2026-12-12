@@ -234,6 +234,16 @@ enum MenuId {
     Help,
 }
 
+/// ページ一覧の右クリックで開くコンテキストメニュー（対象ページとカーソル位置）。
+/// 複製 / 削除の 2 項目。
+#[derive(Clone, Copy)]
+struct CtxMenu {
+    /// 対象ページの index（一覧の行 index）
+    page: usize,
+    /// メニューを表示するカーソル位置（ウィンドウ座標）
+    pos: Point<Pixels>,
+}
+
 /// 縦位置整列: 基準ページで検出した基準線（正規化矩形 + 画像高さで正規化した縦位置 0..1）
 #[derive(Clone)]
 struct AlignRef {
@@ -483,6 +493,8 @@ struct SpreadWindow {
     align_detect: Option<Arc<Mutex<ExportProgress>>>,
     /// メニューバー: 開いているメニュー（外クリック・Esc・項目実行で閉じる）
     menu_open: Option<MenuId>,
+    /// ページ一覧の右クリック コンテキストメニュー（対象ページ + カーソル位置）
+    ctx_menu: Option<CtxMenu>,
     /// ヘルプ: ショートカット一覧ダイアログの表示
     help_panel: bool,
     /// クリックで選択中のページ index（単独表示・基準ページの切替対象）
@@ -630,6 +642,7 @@ impl SpreadWindow {
             align_ref: None,
             align_detect: None,
             menu_open: None,
+            ctx_menu: None,
             help_panel: false,
             selected: None,
             fit_mode: ImageFitMode::FitWindow,
@@ -723,6 +736,11 @@ impl SpreadWindow {
 
     fn page_at(&self, index: usize) -> Option<PageId> {
         self.book.pages().get(index).map(|p| p.id())
+    }
+
+    /// PageId からページ index を求める（構造変更後の再正規化用）。
+    fn index_of_page(&self, id: PageId) -> Option<usize> {
+        self.book.pages().iter().position(|p| p.id() == id)
     }
 
     /// ページの表示画像。履歴 revision が変わっていたら再合成してキャッシュする。
@@ -3013,6 +3031,103 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         cx.notify();
     }
 
+    // ---- ページ複製・削除（右クリック コンテキストメニュー）----
+
+    /// ページを複製して元の直後に挿入する。履歴ごとコピーされるので、コピーは元と同等に
+    /// 編集・undo できる。undo 対象外（構造操作。ページ挿入と同じ扱い）。
+    fn do_duplicate(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.ctx_menu = None;
+        if page >= self.page_count() {
+            return;
+        }
+        // 表示維持用: 現在スプレッドの先頭ページを PageId でアンカーする
+        let anchor = self.current_slot().first().copied().and_then(|i| self.page_at(i));
+        if self.book.duplicate_page(page).is_none() {
+            return;
+        }
+        // index がずれる状態を修正（挿入位置 = page + 1。page 自身の index は変わらない）
+        if let Some(b) = self.fit_basis
+            && b > page
+        {
+            self.fit_basis = Some(b + 1);
+        }
+        self.checked.insert((page + 1).min(self.checked.len()), false);
+        if let Some(s) = self.selected
+            && s > page
+        {
+            self.selected = Some(s + 1);
+        }
+        // 表示を維持する（アンカーしたページを含むスロットへ再正規化）
+        self.offset = anchor
+            .and_then(|id| self.index_of_page(id))
+            .map(|i| self.slot_index_of(i))
+            .unwrap_or(self.offset);
+        // index を持つ一時編集状態はクリア（挿入と同じ方針）
+        self.crop = None;
+        self.crop_adjust = None;
+        self.gap_bands = None;
+        self.freehand = None;
+        self.color_poly = None;
+        self.spot_applied = None;
+        self.watermark_crops.clear();
+        self.align_ref = None;
+        self.deskew_line = None;
+        self.status = Some(format!("p.{} を複製して p.{} に挿入しました", page + 1, page + 2));
+        cx.notify();
+    }
+
+    /// ページを削除する。undo 対象外（構造操作）。最後の 1 ページは保護して削除しない。
+    fn do_delete(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.ctx_menu = None;
+        if page >= self.page_count() {
+            return;
+        }
+        if self.page_count() == 1 {
+            self.status = Some("最後の 1 ページは削除できません".to_string());
+            cx.notify();
+            return;
+        }
+        // 表示維持用: 現在スプレッドの先頭ページ（削除前 index）
+        let anchor = self.current_slot().first().copied();
+        let Some(id) = self.page_at(page) else { return };
+        let removed_was_anchor = anchor == Some(page);
+        self.book.remove_page(id);
+        // index がずれる状態を修正（削除位置より後は -1）
+        self.checked.remove(page);
+        self.fit_basis = match self.fit_basis {
+            Some(b) if b == page => None,
+            Some(b) if b > page => Some(b - 1),
+            b => b,
+        };
+        self.selected = match self.selected {
+            Some(s) if s == page => Some(page.min(self.page_count().saturating_sub(1))),
+            Some(s) if s > page => Some(s - 1),
+            s => s,
+        };
+        // 表示: アンカーページが残っていればそのスロットへ、消えた場合は従来位置のまま
+        // （後方のページが繰り上がって同じ位置を見せる）
+        self.offset = if let Some(a) = anchor
+            && !removed_was_anchor
+        {
+            let a = if a > page { a - 1 } else { a };
+            self.slot_index_of(a)
+        } else {
+            self.offset.min(self.slot_count().saturating_sub(1))
+        };
+        // index を持つ一時編集状態はクリア（挿入と同じ方針）
+        self.crop = None;
+        self.crop_adjust = None;
+        self.gap_bands = None;
+        self.freehand = None;
+        self.color_poly = None;
+        self.spot_applied = None;
+        self.watermark_crops.clear();
+        self.align_ref = None;
+        self.deskew_line = None;
+        self.status = Some(format!("p.{} を削除しました", page + 1));
+        cx.notify();
+    }
+
     // ---- 書き出し ----
 
     /// 既定の書き出し先。読み込み元ディレクトリの隣に <title>_mihiraki.cbz|.epub を置く。
@@ -3233,6 +3348,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.align_ref = None;
         self.align_detect = None;
         self.menu_open = None;
+        self.ctx_menu = None;
         self.help_panel = false;
         self.color_mode = ColorToolMode::BaseColor;
         self.range_shape = RangeShape::Freehand;
@@ -3836,10 +3952,15 @@ impl Render for SpreadWindow {
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle(cx))
-            // メニュー外クリックで閉じる（メニュー項目・ツールボタンは伝播を止めるので届かない）
+            // メニュー・コンテキストメニューの外側クリックで閉じる
+            // （メニュー項目・ツールボタンは伝播を止めるので届かない）
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _w, cx| {
                 if this.menu_open.is_some() {
                     this.menu_open = None;
+                    cx.notify();
+                }
+                if this.ctx_menu.is_some() {
+                    this.ctx_menu = None;
                     cx.notify();
                 }
             }))
@@ -3883,8 +4004,12 @@ impl Render for SpreadWindow {
                 if this.path_input_active || this.open_panel {
                     this.handle_path_key(ev, cx);
                 } else if ev.keystroke.key.as_str() == "escape" {
-                    // Esc は手前から: メニュー → ヘルプ → 書き出しダイアログ
-                    if this.menu_open.is_some() {
+                    // Esc は手前から: コンテキストメニュー → メニュー → ヘルプ → 書き出しダイアログ
+                    if this.ctx_menu.is_some() {
+                        this.ctx_menu = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.menu_open.is_some() {
                         this.menu_open = None;
                         cx.stop_propagation();
                         cx.notify();
@@ -3922,6 +4047,12 @@ impl Render for SpreadWindow {
                 help_dialog(cx).into_any_element()
             } else if self.is_processing() {
                 busy_scrim(self, cx).into_any_element()
+            } else {
+                div().into_any_element()
+            })
+            // ページ一覧の右クリック コンテキストメニュー（カーソル位置に開く）
+            .child(if let Some(m) = &self.ctx_menu {
+                deferred(anchored().position(m.pos).child(ctx_menu_panel(self, cx))).into_any_element()
             } else {
                 div().into_any_element()
             })
@@ -4206,7 +4337,7 @@ fn menu_panel(
 /// メニュー項目: 左にラベル・右にショートカット表記。クリックでメニューを閉じてから実行する。
 fn menu_item(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     shortcut: &'static str,
     cx: &mut Context<SpreadWindow>,
     f: impl Fn(&mut SpreadWindow, &mut Window, &mut Context<SpreadWindow>) + 'static,
@@ -4229,12 +4360,35 @@ fn menu_item(
             f(this, w, cx);
             cx.notify();
         }))
-        .child(label)
+        .child(label.into())
         .child(div().text_color(rgb(FG_DIM)).child(shortcut))
 }
 
 fn menu_separator() -> impl IntoElement {
     div().h(px(1.0)).my_1().mx_2().bg(rgb(0x000000))
+}
+
+/// ページ一覧の右クリック コンテキストメニュー（複製 / 削除）。
+/// `deferred(anchored().position(カーソル位置))` で開く。
+fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let page = this.ctx_menu.map(|m| m.page).unwrap_or(0);
+    div()
+        .occlude()
+        .flex()
+        .flex_col()
+        .min_w(px(180.0))
+        .py_1()
+        .rounded_sm()
+        .bg(rgb(BG_PANEL))
+        .border_1()
+        .border_color(rgb(0x000000))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .child(menu_item("ctx-dup", format!("複製（p.{}）", page + 1), "", cx, move |this, _w, cx| {
+            this.do_duplicate(page, cx);
+        }))
+        .child(menu_item("ctx-del", "削除", "", cx, move |this, _w, cx| {
+            this.do_delete(page, cx);
+        }))
 }
 
 /// ヘルプ: ショートカット一覧（モーダル）。パネル外クリック・Esc・✕ で閉じる。
@@ -5065,6 +5219,12 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                 let from = payload.index;
                 let at = this.drop_at.unwrap_or(from);
                 this.do_reorder(from, at, cx);
+            }))
+            // 右クリックでコンテキストメニュー（複製 / 削除）をカーソル位置に開く
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                this.ctx_menu = Some(CtxMenu { page: i, pos: ev.position });
+                this.menu_open = None;
+                cx.notify();
             }))
             .on_click(cx.listener(move |this, _ev, _w, cx| this.jump_to(i, cx)))
             // チェックボックス（一括適用対象のトグル。行クリック＝移動とは独立して効く）
