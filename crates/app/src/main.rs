@@ -12,10 +12,11 @@ use std::{
 use std::sync::mpsc::TryRecvError;
 
 use gpui::{
-    actions, div, img, App, Application, Bounds, ClickEvent, Context, FocusHandle, Focusable,
-    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    PathPromptOptions, Point, Pixels, Render, RenderImage, ScrollWheelEvent, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, prelude::*, px, rgb, rgba, size,
+    actions, anchored, deferred, div, img, App, Application, Bounds, ClickEvent, Context,
+    FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, PathPromptOptions, Point, Pixels, Render, RenderImage,
+    ScrollWheelEvent, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    prelude::*, px, rgb, rgba, size,
 };
 use model::book::{Book, PageId};
 use model::export::{
@@ -31,7 +32,7 @@ use image::GenericImageView;
 
 actions!(
     spread,
-    [NextPage, PrevPage, ToggleView, RotateRight, RotateLeft, UndoPage, RedoPage, ToggleSingle, ToggleFitMode, Quit]
+    [NextPage, PrevPage, ToggleView, RotateRight, RotateLeft, UndoPage, RedoPage, ToggleSingle, ToggleFitMode, Quit, OpenBook, SaveBook, ExportBook]
 );
 
 const BG_WINDOW: u32 = 0x16161a;
@@ -224,6 +225,15 @@ struct DeskewLine {
     angle: f32,
 }
 
+/// メニューバーの開いているメニュー
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuId {
+    File,
+    Edit,
+    View,
+    Help,
+}
+
 /// 縦位置整列: 基準ページで検出した基準線（正規化矩形 + 画像高さで正規化した縦位置 0..1）
 #[derive(Clone)]
 struct AlignRef {
@@ -355,7 +365,10 @@ enum ParamNudge {
 }
 
 // レイアウト定数。キャンバスのマウス座標計算と要素の高さで共用する。
-const HEADER_H: f32 = 44.0;
+/// メニューバー（ファイル/編集/表示/ヘルプ）の高さ
+const MENU_H: f32 = 28.0;
+/// キャンバス座標の原点 = ヘッダー 44px + メニューバー 28px
+const HEADER_H: f32 = 44.0 + MENU_H;
 const FOOTER_H: f32 = 30.0;
 const TOOLBAR_R1_H: f32 = 34.0;
 const TOOLBAR_PARAM_H: f32 = 30.0;
@@ -468,6 +481,10 @@ struct SpreadWindow {
     align_ref: Option<AlignRef>,
     /// 縦位置整列: 一括適用のバックグラウンド直線検出ジョブ（進捗カウンタ）
     align_detect: Option<Arc<Mutex<ExportProgress>>>,
+    /// メニューバー: 開いているメニュー（外クリック・Esc・項目実行で閉じる）
+    menu_open: Option<MenuId>,
+    /// ヘルプ: ショートカット一覧ダイアログの表示
+    help_panel: bool,
     /// クリックで選択中のページ index（単独表示・基準ページの切替対象）
     selected: Option<usize>,
     /// 画像の表示方法
@@ -606,6 +623,8 @@ impl SpreadWindow {
             deskew_line: None,
             align_ref: None,
             align_detect: None,
+            menu_open: None,
+            help_panel: false,
             selected: None,
             fit_mode: ImageFitMode::FitWindow,
             fit_basis: None,
@@ -3134,6 +3153,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.deskew_line = None;
         self.align_ref = None;
         self.align_detect = None;
+        self.menu_open = None;
+        self.help_panel = false;
         self.color_mode = ColorToolMode::BaseColor;
         self.range_shape = RangeShape::Freehand;
         self.exclude_colors.clear();
@@ -3390,6 +3411,41 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         }
         self.apply_scoped(EditOp::Rotate { quarter_turns: -1 });
         cx.notify();
+    }
+
+    fn open_book(&mut self, _: &OpenBook, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_processing() {
+            return;
+        }
+        self.menu_open = None;
+        self.open_panel = true;
+        self.path_input_active = true;
+        self.export_panel = false;
+        cx.notify();
+    }
+
+    fn save_book(&mut self, _: &SaveBook, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_processing() {
+            return;
+        }
+        self.menu_open = None;
+        self.do_save();
+        cx.notify();
+    }
+
+    fn export_book(&mut self, _: &ExportBook, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_processing() {
+            return;
+        }
+        self.menu_open = None;
+        self.export_panel = true;
+        self.open_panel = false;
+        self.path_input_active = false;
+        cx.notify();
+    }
+
+    fn quit_app(&mut self, _: &Quit, _: &mut Window, cx: &mut Context<Self>) {
+        cx.quit();
     }
 
     fn undo_page(&mut self, _: &UndoPage, _: &mut Window, cx: &mut Context<Self>) {
@@ -3699,6 +3755,17 @@ impl Render for SpreadWindow {
             .flex()
             .flex_col()
             .track_focus(&self.focus_handle(cx))
+            // メニュー外クリックで閉じる（メニュー項目・ツールボタンは伝播を止めるので届かない）
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _w, cx| {
+                if this.menu_open.is_some() {
+                    this.menu_open = None;
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(Self::open_book))
+            .on_action(cx.listener(Self::save_book))
+            .on_action(cx.listener(Self::export_book))
+            .on_action(cx.listener(Self::quit_app))
             .on_action(cx.listener(Self::next_page))
             .on_action(cx.listener(Self::prev_page))
             .on_action(cx.listener(Self::toggle_view))
@@ -3724,13 +3791,25 @@ impl Render for SpreadWindow {
                 }
                 if this.path_input_active || this.open_panel {
                     this.handle_path_key(ev, cx);
-                } else if this.export_panel && ev.keystroke.key.as_str() == "escape" {
-                    this.export_panel = false;
-                    cx.stop_propagation();
-                    cx.notify();
+                } else if ev.keystroke.key.as_str() == "escape" {
+                    // Esc は手前から: メニュー → ヘルプ → 書き出しダイアログ
+                    if this.menu_open.is_some() {
+                        this.menu_open = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.help_panel {
+                        this.help_panel = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.export_panel {
+                        this.export_panel = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
                 }
             }))
             .child(header(self.title.clone(), page_info, cx))
+            .child(menu_bar(self, cx))
             .child(
                 div()
                     .flex()
@@ -3748,6 +3827,8 @@ impl Render for SpreadWindow {
                 open_dialog(self, cx).into_any_element()
             } else if self.export_panel {
                 export_dialog(self, cx).into_any_element()
+            } else if self.help_panel {
+                help_dialog(cx).into_any_element()
             } else if self.is_processing() {
                 busy_scrim(self, cx).into_any_element()
             } else {
@@ -3886,6 +3967,259 @@ fn header(
                     cx.notify();
                 })),
         )
+}
+
+/// メニューバー: ファイル / 編集 / 表示 / ヘルプ。
+/// クリックでドロップダウンを開閉し、開いている間はホバーで隣のメニューへ切り替わる。
+/// 外クリック（ルートの on_mouse_down）・Esc・項目実行で閉じる。
+fn menu_bar(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(px(MENU_H))
+        .px_2()
+        .bg(rgb(BG_PANEL))
+        .border_b_1()
+        .border_color(rgb(0x000000));
+    for (menu, id, label) in [
+        (MenuId::File, "menu-file", "ファイル"),
+        (MenuId::Edit, "menu-edit", "編集"),
+        (MenuId::View, "menu-view", "表示"),
+        (MenuId::Help, "menu-help", "ヘルプ"),
+    ] {
+        let open = this.menu_open == Some(menu);
+        let mut title = div()
+            .id(id)
+            .relative()
+            .h(px(MENU_H))
+            .flex()
+            .items_center()
+            .px_2()
+            .rounded_sm()
+            .text_xs()
+            .text_color(rgb(if open { FG } else { FG_DIM }))
+            .bg(rgb(if open { BG_CANVAS } else { BG_PANEL }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
+                cx.stop_propagation();
+                this.menu_open = if this.menu_open == Some(menu) { None } else { Some(menu) };
+                cx.notify();
+            }))
+            .on_mouse_move(cx.listener(move |this, _ev, _w, cx| {
+                if this.menu_open.is_some() && this.menu_open != Some(menu) {
+                    this.menu_open = Some(menu);
+                    cx.notify();
+                }
+            }))
+            .child(label);
+        if open {
+            // ドロップダウンはタイトル直下へ。deferred で最前面、anchored で画面端に収める
+            title = title.child(deferred(
+                anchored()
+                    .offset(Point::new(px(0.0), px(MENU_H)))
+                    .child(menu_panel(menu, this, cx)),
+            ));
+        }
+        row = row.child(title);
+    }
+    row
+}
+
+/// ドロップダウン本体。項目は menu_item（実行後にメニューを閉じる）。
+fn menu_panel(
+    menu: MenuId,
+    this: &SpreadWindow,
+    cx: &mut Context<SpreadWindow>,
+) -> impl IntoElement {
+    let mut panel = div()
+        .occlude()
+        .flex()
+        .flex_col()
+        .min_w(px(240.0))
+        .py_1()
+        .rounded_sm()
+        .bg(rgb(BG_PANEL))
+        .border_1()
+        .border_color(rgb(0x000000))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation());
+    match menu {
+        MenuId::File => {
+            panel = panel
+                .child(menu_item("mi-open", "開く…", "Ctrl+O", cx, |this, _w, cx| {
+                    this.open_panel = true;
+                    this.path_input_active = true;
+                    this.export_panel = false;
+                    cx.notify();
+                }))
+                .child(menu_item("mi-save", "保存", "Ctrl+S", cx, |this, _w, cx| {
+                    this.do_save();
+                    cx.notify();
+                }))
+                .child(menu_item("mi-export", "書き出し…", "Ctrl+E", cx, |this, _w, cx| {
+                    this.export_panel = true;
+                    this.open_panel = false;
+                    this.path_input_active = false;
+                    cx.notify();
+                }))
+                .child(menu_separator())
+                .child(menu_item("mi-quit", "終了", "Ctrl+Q", cx, |_this, _w, cx| {
+                    cx.quit();
+                }));
+        }
+        MenuId::Edit => {
+            panel = panel
+                .child(menu_item("mi-undo", "元に戻す", "U", cx, |this, w, cx| {
+                    this.undo_page(&UndoPage, w, cx);
+                }))
+                .child(menu_item("mi-redo", "やり直し", "Shift+U", cx, |this, w, cx| {
+                    this.redo_page(&RedoPage, w, cx);
+                }));
+        }
+        MenuId::View => {
+            let single_label = match this
+                .selected
+                .and_then(|i| this.page_at(i))
+                .and_then(|id| this.book.page(id))
+            {
+                Some(page) if page.is_single_display() => "見開きに戻す",
+                _ => "単独表示",
+            };
+            let fit_label = match this.fit_mode {
+                ImageFitMode::FitWindow => "フィット: ウィンドウ",
+                ImageFitMode::ActualSize => "フィット: 原寸大",
+            };
+            panel = panel
+                .child(menu_item("mi-single", single_label, "S", cx, |this, w, cx| {
+                    this.toggle_single_page(&ToggleSingle, w, cx);
+                }))
+                .child(menu_item("mi-fit", fit_label, "F", cx, |this, w, cx| {
+                    this.toggle_fit_mode(&ToggleFitMode, w, cx);
+                }))
+                .child(menu_item("mi-viewmode", "表示モード切替", "V", cx, |this, w, cx| {
+                    this.toggle_view(&ToggleView, w, cx);
+                }))
+                .child(menu_item("mi-fullscreen", "全画面", "", cx, |_this, w, _cx| {
+                    w.toggle_fullscreen();
+                }));
+        }
+        MenuId::Help => {
+            panel = panel.child(menu_item("mi-keys", "ショートカット一覧", "", cx, |this, _w, cx| {
+                this.help_panel = true;
+                cx.notify();
+            }));
+        }
+    }
+    panel
+}
+
+/// メニュー項目: 左にラベル・右にショートカット表記。クリックでメニューを閉じてから実行する。
+fn menu_item(
+    id: &'static str,
+    label: &'static str,
+    shortcut: &'static str,
+    cx: &mut Context<SpreadWindow>,
+    f: impl Fn(&mut SpreadWindow, &mut Window, &mut Context<SpreadWindow>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .h(px(26.0))
+        .px_3()
+        .text_xs()
+        .text_color(rgb(FG))
+        .hover(|s| s.bg(rgb(BG_CANVAS)))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _ev, w, cx| {
+            this.menu_open = None;
+            f(this, w, cx);
+            cx.notify();
+        }))
+        .child(label)
+        .child(div().text_color(rgb(FG_DIM)).child(shortcut))
+}
+
+fn menu_separator() -> impl IntoElement {
+    div().h(px(1.0)).my_1().mx_2().bg(rgb(0x000000))
+}
+
+/// ヘルプ: ショートカット一覧（モーダル）。パネル外クリック・Esc・✕ で閉じる。
+fn help_dialog(cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let keys: &[(&str, &str)] = &[
+        ("ページ送り / 戻し", "→・PageDown・Space / ←・PageUp"),
+        ("開く / 保存 / 書き出し", "Ctrl+O / Ctrl+S / Ctrl+E"),
+        ("元に戻す / やり直し", "U / Shift+U"),
+        ("単独表示（選択ページ）", "S"),
+        ("フィット切替", "F"),
+        ("表示モード切替", "V"),
+        ("右回転 / 左回転", "R / L"),
+        ("終了", "Ctrl+Q"),
+        ("メニュー・ダイアログを閉じる", "Esc"),
+    ];
+    let mut panel = div()
+        .id("help-dialog")
+        .occlude()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_3()
+        .w(px(480.0))
+        .rounded_sm()
+        .bg(rgb(BG_PANEL))
+        .border_1()
+        .border_color(rgb(0x000000))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(div().text_sm().text_color(rgb(FG)).child("ショートカット一覧"))
+                .child(tool_button("help-cancel", "✕", false, cx, |this, _ev, _w, cx| {
+                    this.help_panel = false;
+                    cx.notify();
+                })),
+        );
+    for (label, key) in keys {
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .h(px(24.0))
+                .text_xs()
+                .child(div().text_color(rgb(FG)).child(*label))
+                .child(div().text_color(rgb(FG_DIM)).child(*key)),
+        );
+    }
+    panel = panel.child(
+        div()
+            .pt_1()
+            .text_xs()
+            .text_color(rgb(FG_DIM))
+            .child("ツール切替・ページめくり・ドラッグ操作はマウスで行います"),
+    );
+    div()
+        .id("help-scrim")
+        .occlude()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgba(0x00000099))
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _w, cx| {
+            this.help_panel = false;
+            cx.notify();
+        }))
+        .child(panel)
 }
 
 /// 中央: ページ表示領域（見開き 2 枚 or 単ページ 1 枚、各ページに番号バッジ）。
@@ -6079,6 +6413,9 @@ fn main() {
             KeyBinding::new("f", ToggleFitMode, None),
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("ctrl-q", Quit, None),
+            KeyBinding::new("ctrl-o", OpenBook, None),
+            KeyBinding::new("ctrl-s", SaveBook, None),
+            KeyBinding::new("ctrl-e", ExportBook, None),
         ]);
 
         let bounds = Bounds::centered(None, size(px(1200.0), px(800.0)), cx);
