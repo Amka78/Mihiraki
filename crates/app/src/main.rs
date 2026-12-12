@@ -13,10 +13,10 @@ use std::sync::mpsc::TryRecvError;
 
 use gpui::{
     actions, anchored, deferred, div, img, App, Application, Bounds, ClickEvent, Context,
-    FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PathPromptOptions, Point, Pixels, Render, RenderImage,
-    ScrollWheelEvent, SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    prelude::*, px, rgb, rgba, size,
+    DragMoveEvent, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Point, Pixels, Render, RenderImage,
+    ScrollHandle, ScrollWheelEvent, SharedString, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, prelude::*, px, rgb, rgba, size,
 };
 use model::book::{Book, PageId};
 use model::export::{
@@ -517,6 +517,12 @@ struct SpreadWindow {
     path_input_active: bool,
     /// 最近開いたパス（表示用・先頭が最新、最大 4 件）
     recent: Vec<PathBuf>,
+    /// ページ並べ替え: ドラッグ中の行 index（右パネルのページ一覧）
+    drag_from: Option<usize>,
+    /// ページ並べ替え: ドロップ位置（0..=ページ数。「行 at の前」に挿入。ページ数 = 末尾）
+    drop_at: Option<usize>,
+    /// ページ並べ替え: ページ一覧のスクロール状態（ドラッグ中の端自動スクロール用）
+    list_scroll: ScrollHandle,
 }
 
 /// 書き出し行の表示。
@@ -641,6 +647,9 @@ impl SpreadWindow {
             path_input: String::new(),
             path_input_active: false,
             recent,
+            drag_from: None,
+            drop_at: None,
+            list_scroll: ScrollHandle::new(),
         }
     }
 
@@ -2934,6 +2943,76 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         cx.notify();
     }
 
+    // ---- ページ並べ替え（右パネルのドラッグ&ドロップ）----
+
+    /// ドラッグ&ドロップでページを並べ替える。`from` はドラッグ元の行 index、
+    /// `at` はドロップ位置（0..=ページ数。「行 at の前」に挿入。ページ数 = 末尾）。
+    /// undo 対象外（構造操作。ページ挿入と同じ扱い）。
+    fn do_reorder(&mut self, from: usize, at: usize, cx: &mut Context<Self>) {
+        let n = self.page_count();
+        self.drop_at = None;
+        self.drag_from = None;
+        if from >= n {
+            return;
+        }
+        let at = at.min(n);
+        // at と同じ位置（行 at の前 = at==from、行 at-1 の後 = at==from+1）は no-op。
+        // それ以外は「ポインタが行の前後どちら」かで最終位置を決める。
+        let pos = if at > from { at - 1 } else { at };
+        if pos == from {
+            return;
+        }
+
+        // ドラッグ元を除いた並びの pos へ挿入した PageId 列を組み立てる
+        let ids: Vec<PageId> = self.book.pages().iter().map(|p| p.id()).collect();
+        let dragged = ids[from];
+        let mut rest: Vec<PageId> = Vec::with_capacity(n);
+        rest.extend(ids.iter().take(from));
+        rest.extend(ids.iter().skip(from + 1));
+        rest.insert(pos, dragged);
+        // 古い index → 新しい index のマップ
+        let new_of: HashMap<PageId, usize> =
+            rest.iter().enumerate().map(|(i, id)| (*id, i)).collect();
+        // 表示維持用: 現在のスプレッド先頭ページを PageId でアンカーする
+        let anchor = self.current_slot().first().copied().and_then(|i| ids.get(i).copied());
+
+        if !self.book.reorder_to(&rest) {
+            return;
+        }
+        let remap = |old: usize| new_of[&ids[old]];
+
+        // 選択ページは移動したページに追従する
+        self.selected = Some(remap(from));
+        // チェック状態はページに随伴して並べ替える
+        let mut new_checked = vec![false; n];
+        for old in 0..n {
+            new_checked[new_of[&ids[old]]] = self.checked[old];
+        }
+        self.checked = new_checked;
+        // 基準ページ（fit_basis）もページに追従して再マップする
+        if let Some(b) = self.fit_basis {
+            self.fit_basis = Some(remap(b));
+        }
+        // index を持つ一時編集状態はページ挿入と同じ方針でクリアする
+        self.crop = None;
+        self.crop_adjust = None;
+        self.gap_bands = None;
+        self.freehand = None;
+        self.color_poly = None;
+        self.spot_applied = None;
+        self.watermark_crops.clear();
+        self.align_ref = None;
+        self.deskew_line = None;
+        // 表示を維持する（アンカーしたページを含むスロットへ再正規化）
+        self.offset = anchor
+            .and_then(|id| new_of.get(&id).copied())
+            .map(|i| self.slot_index_of(i))
+            .unwrap_or(0);
+
+        self.status = Some(format!("p.{} を {} の位置へ移動しました", from + 1, pos + 1));
+        cx.notify();
+    }
+
     // ---- 書き出し ----
 
     /// 既定の書き出し先。読み込み元ディレクトリの隣に <title>_mihiraki.cbz|.epub を置く。
@@ -3163,6 +3242,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.insert_color = None;
         self.insert_w = 1000;
         self.insert_h = 1400;
+        self.drag_from = None;
+        self.drop_at = None;
         self.watermark_mode = WatermarkToolMode::Cutout;
         self.watermark_rect = None;
         self.watermark_crops.clear();
@@ -3759,6 +3840,16 @@ impl Render for SpreadWindow {
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _ev, _w, cx| {
                 if this.menu_open.is_some() {
                     this.menu_open = None;
+                    cx.notify();
+                }
+            }))
+            // ページ並べ替えドラッグがドロップされずに終わった（キャンセル）場合の後始末。
+            // バブルの末尾なのでドロップ成功時は on_drop 側で既に状態がクリア済み
+            // （伝播が止まる）で、ここには来ない。
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _ev, _w, cx| {
+                if (this.drag_from.is_some() || this.drop_at.is_some()) && cx.has_active_drag() {
+                    this.drag_from = None;
+                    this.drop_at = None;
                     cx.notify();
                 }
             }))
@@ -4738,6 +4829,50 @@ fn fit_dims(iw: u32, ih: u32, max_w: f32, max_h: f32) -> (f32, f32) {
     ((iw as f32 * scale).max(1.0), (ih as f32 * scale).max(1.0))
 }
 
+/// ページ並べ替えのドラッグ&ドロップ: ドラッグ開始時に運ぶデータ。
+/// ゴースト表示に必要な情報をスナップショットする（アプリ状態に触らず描画できるように）。
+#[derive(Clone)]
+struct DragPayload {
+    /// ドラッグ元のページ index（一覧の行 index）
+    index: usize,
+    /// ゴースト表示用のサムネイル（ページ一覧の表示用キャッシュと同じもの）
+    thumb: Option<Arc<RenderImage>>,
+    /// ゴースト表示用のラベル（p.N）
+    label: SharedString,
+}
+
+/// ドラッグ中のゴースト描画（カーソルに追従して半透明の行を表示する）。
+struct PageDragGhost {
+    thumb: Option<Arc<RenderImage>>,
+    label: SharedString,
+}
+
+impl Render for PageDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let mut thumb_box = div()
+            .w(px(THUMB_BOX_W))
+            .h(px(THUMB_BOX_H))
+            .rounded_sm()
+            .bg(rgb(0x00000033))
+            .overflow_hidden();
+        if let Some(thumb) = &self.thumb {
+            thumb_box = thumb_box
+                .child(img(thumb.clone()).w(px(THUMB_BOX_W)).h(px(THUMB_BOX_H)).object_fit(ObjectFit::Fill));
+        }
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(0x00000099))
+            .child(thumb_box)
+            .child(div().text_xs().text_color(rgb(FG)).child(self.label.clone()))
+    }
+}
+
 /// 右サイドパネル: 上に寸法最大ページ（フィット自動基準と同じく縦最大）の大きめタイル、
 /// 下に全ページのサムネイル一覧。クリックで該当ページへ移動する。
 fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
@@ -4812,7 +4947,8 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         );
     }
 
-    // 全ページのサムネイル一覧（スクロール可能）
+    // 全ページのサムネイル一覧（スクロール可能）。ドラッグ中の端自動スクロールと
+    // ドロップ位置の表示は、このコンテナと各サムネイル行の on_drag_move で更新する。
     let mut list = div()
         .id("panel-list")
         .flex_1()
@@ -4823,13 +4959,47 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         .px_1()
         .pb_1()
         .overflow_y_scroll()
-        .scrollbar_width(px(6.0));
+        .scrollbar_width(px(6.0))
+        .track_scroll(&this.list_scroll)
+        .on_drag_move::<DragPayload>(cx.listener(
+            move |this, ev: &DragMoveEvent<DragPayload>, _w, cx| {
+                // 一覧の上端/下端 24px 以内で自動スクロール（12px/イベント）
+                let b = ev.bounds;
+                let y: f32 = ev.event.position.y.into();
+                let top: f32 = b.top().into();
+                let bottom: f32 = b.bottom().into();
+                let handle = this.list_scroll.clone();
+                let off = handle.offset();
+                let off_y: f32 = off.y.into();
+                let max_y: f32 = handle.max_offset().height.into();
+                const EDGE: f32 = 24.0;
+                const STEP: f32 = 12.0;
+                let mut ny = off_y;
+                if y < top + EDGE {
+                    ny = (off_y - STEP).max(0.0);
+                } else if y > bottom - EDGE {
+                    ny = (off_y + STEP).min(max_y);
+                }
+                if (ny - off_y).abs() > 0.01 {
+                    handle.set_offset(Point::new(px(off.x.into()), px(ny)));
+                    cx.notify();
+                }
+            },
+        ));
     let current_slot = this.current_slot();
     for i in 0..count {
         let Some(id) = this.page_at(i) else { continue };
         let current = current_slot.contains(&i);
         let checked = this.checked.get(i).copied().unwrap_or(false);
         let label = SharedString::from(format!("p.{}", i + 1));
+        let dragging_from_here = this.drag_from == Some(i);
+
+        // ドロップ位置のインジケータ（行 i の前に挿入される場合のみこの行の前に線を引く）
+        if this.drop_at == Some(i) {
+            list = list.child(
+                div().mx_1().h(px(2.0)).rounded_sm().bg(rgb(ACCENT)),
+            );
+        }
 
         let mut thumb_box = div()
             .w(px(THUMB_BOX_W))
@@ -4847,51 +5017,90 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                 .child(img(thumb).w(px(tw)).h(px(th)).object_fit(ObjectFit::Fill));
         }
 
-        list = list.child(
-            div()
-                .id(SharedString::from(format!("thumb-{}", i)))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .px_1()
-                .py_1()
-                .rounded_sm()
-                .bg(rgb(if current {
-                    0x2f4055
-                } else if checked {
-                    0x2d4a3a
-                } else {
-                    BG_CANVAS
-                }))
-                .on_click(cx.listener(move |this, _ev, _w, cx| this.jump_to(i, cx)))
-                // チェックボックス（一括適用対象のトグル。行クリック＝移動とは独立して効く）
-                .child(
-                    div()
-                        .id(SharedString::from(format!("check-{}", i)))
-                        .w(px(14.0))
-                        .h(px(14.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(if checked { ACCENT } else { 0x3a4252 }))
-                        .bg(rgb(if checked { ACCENT } else { BG_CANVAS }))
-                        .on_click(cx.listener(move |this, _ev, _w, cx| {
-                            this.toggle_checked(i);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
-                        .child(if checked {
-                            div().text_xs().text_color(rgb(0xffffff)).child("✓").into_any_element()
-                        } else {
-                            div().into_any_element()
-                        }),
-                )
-                .child(thumb_box)
-                .child(div().text_xs().text_color(rgb(FG)).child(label)),
-        );
+        let row = div()
+            .id(SharedString::from(format!("thumb-{}", i)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .py_1()
+            .rounded_sm()
+            .bg(rgb(if current {
+                0x2f4055
+            } else if checked {
+                0x2d4a3a
+            } else {
+                BG_CANVAS
+            }))
+            .opacity(if dragging_from_here { 0.45 } else { 1.0 })
+            // ドラッグ&ドロップ並べ替え: 行を掴んでドラッグするとゴーストが追従し、
+            // 行の上で離すとその位置へ移動する（クリック＝移動はドラッグとの共存で
+            // そのまま効く）。ドラッグ開始は on_drag_move の初回で検知する。
+            .on_drag(
+                DragPayload {
+                    index: i,
+                    thumb: this.page_thumb(id),
+                    label: label.clone(),
+                },
+                |payload, _offset, _w, cx| {
+                    cx.new(|_| PageDragGhost {
+                        thumb: payload.thumb.clone(),
+                        label: payload.label.clone(),
+                    })
+                },
+            )
+            .on_drag_move::<DragPayload>(cx.listener(move |this, ev: &DragMoveEvent<DragPayload>, _w, cx| {
+                // 行の上半分 = この行の前に挿入、下半分 = この行の後に挿入
+                this.drag_from.get_or_insert(ev.drag(cx).index);
+                let b = ev.bounds;
+                let half = b.top() + b.size.height * 0.5;
+                let at = if ev.event.position.y < half { i } else { i + 1 };
+                if this.drop_at != Some(at) {
+                    this.drop_at = Some(at);
+                    cx.notify();
+                }
+            }))
+            .on_drop::<DragPayload>(cx.listener(move |this, payload: &DragPayload, _w, cx| {
+                let from = payload.index;
+                let at = this.drop_at.unwrap_or(from);
+                this.do_reorder(from, at, cx);
+            }))
+            .on_click(cx.listener(move |this, _ev, _w, cx| this.jump_to(i, cx)))
+            // チェックボックス（一括適用対象のトグル。行クリック＝移動とは独立して効く）
+            .child(
+                div()
+                    .id(SharedString::from(format!("check-{}", i)))
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(rgb(if checked { ACCENT } else { 0x3a4252 }))
+                    .bg(rgb(if checked { ACCENT } else { BG_CANVAS }))
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        this.toggle_checked(i);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(if checked {
+                        div().text_xs().text_color(rgb(0xffffff)).child("✓").into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }),
+            )
+            .child(thumb_box)
+            .child(div().text_xs().text_color(rgb(FG)).child(label));
+        list = list.child(row);
+
+        // ドロップ位置が一覧末尾（最後の行の後）のときは末尾に線を引く
+        if this.drop_at == Some(count) && i == count - 1 {
+            list = list.child(
+                div().mx_1().h(px(2.0)).rounded_sm().bg(rgb(ACCENT)),
+            );
+        }
     }
 
     // チェック操作（一括適用の対象選択）+ ページ一覧
