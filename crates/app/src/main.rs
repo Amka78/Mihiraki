@@ -431,6 +431,8 @@ struct SpreadWindow {
     scope: ApplyScope,
     /// 一括適用対象のチェック状態（ページ index 分。右のページ一覧で切替）
     checked: Vec<bool>,
+    /// 全選択 / 左のみ / 右のみ を「表示中のページ以降」に限定するモード（チェックブロックのトグル）
+    checked_from_current: bool,
     /// ページ挿入: 位置（前 = true / 後 = false）
     insert_before: bool,
     /// ページ挿入: 背景色（ページクリックでサンプル）。None なら未設定
@@ -610,6 +612,7 @@ impl SpreadWindow {
             tool: Tool::None,
             scope: ApplyScope::Visible,
             checked,
+            checked_from_current: false,
             insert_before: true,
             insert_color: None,
             insert_w: 1000,
@@ -965,9 +968,15 @@ impl SpreadWindow {
         }
     }
 
-    /// 全ページをチェックする（一括適用対象）
+    /// 全ページをチェックする（一括適用対象）。
+    /// 「表示中のページ以降」モードなら、現在表示中のスロットの先頭ページから末尾まで。
     fn select_all_checked(&mut self) {
-        self.checked = vec![true; self.page_count()];
+        self.checked = if self.checked_from_current {
+            let from = self.current_slot().first().copied().unwrap_or(0);
+            (0..self.page_count()).map(|i| i >= from).collect()
+        } else {
+            vec![true; self.page_count()]
+        };
     }
 
     /// チェックをすべて解除する
@@ -975,24 +984,36 @@ impl SpreadWindow {
         self.checked = vec![false; self.page_count()];
     }
 
-    /// 各スロットの左ページ（表示上の左。単独スロットは 1 枚目）だけをチェックする
+    /// 各スロットの左ページ（表示上の左。単独スロットは 1 枚目）だけをチェックする。
+    /// 「表示中のページ以降」モードなら、表示中スロットの先頭ページ以降の左ページのみ。
     fn select_left_checked(&mut self) {
+        let from = self
+            .checked_from_current
+            .then(|| self.current_slot().first().copied())
+            .flatten();
         self.checked = vec![false; self.page_count()];
         for slot in self.slots() {
             if let Some(&i) = slot.first()
                 && i < self.checked.len()
+                && from.is_none_or(|f| i >= f)
             {
                 self.checked[i] = true;
             }
         }
     }
 
-    /// 各スロットの右ページ（表示上の右）だけをチェックする
+    /// 各スロットの右ページ（表示上の右）だけをチェックする。
+    /// 「表示中のページ以降」モードなら、表示中スロットの先頭ページ以降の右ページのみ。
     fn select_right_checked(&mut self) {
+        let from = self
+            .checked_from_current
+            .then(|| self.current_slot().first().copied())
+            .flatten();
         self.checked = vec![false; self.page_count()];
         for slot in self.slots() {
             if let Some(&i) = slot.get(1)
                 && i < self.checked.len()
+                && from.is_none_or(|f| i >= f)
             {
                 self.checked[i] = true;
             }
@@ -5441,6 +5462,61 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                 .text_xs()
                 .text_color(rgb(FG_DIM))
                 .child("チェック（一括適用対象）"),
+        )
+        // 全選択 / 左のみ / 右のみ の対象を「表示中のページ以降」に限定するかどうか
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .pb_1()
+                .child(
+                    div()
+                        .id("check-from-current")
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(rgb(if this.checked_from_current {
+                            ACCENT
+                        } else {
+                            0x3a4252
+                        }))
+                        .bg(rgb(if this.checked_from_current {
+                            ACCENT
+                        } else {
+                            BG_CANVAS
+                        }))
+                        .on_click(cx.listener(|this, _ev, _w, cx| {
+                            this.checked_from_current = !this.checked_from_current;
+                            this.status = Some(if this.checked_from_current {
+                                "全選択・左のみ・右のみは表示中のページ以降を対象にします".to_string()
+                            } else {
+                                "全選択・左のみ・右のみは全ページ（全スロット）を対象にします".to_string()
+                            });
+                            cx.notify();
+                        }))
+                        .child(if this.checked_from_current {
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0xffffff))
+                                .child("✓")
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("表示中のページ以降のみ"),
+                ),
         )
         .child(
             div()
