@@ -104,7 +104,7 @@ fn close(a: [u8; 3], b: [u8; 3], tol: u8) -> bool {
 fn fill_holes(mask: &mut [bool], w: usize, h: usize) {
     let mut reach = vec![false; w * h];
     let mut queue = VecDeque::new();
-    let mut push = |x: usize, y: usize, mask: &[bool], reach: &mut [bool], queue: &mut VecDeque<(usize, usize)>| {
+    let push = |x: usize, y: usize, mask: &[bool], reach: &mut [bool], queue: &mut VecDeque<(usize, usize)>| {
         if !mask[y * w + x] && !reach[y * w + x] {
             reach[y * w + x] = true;
             queue.push_back((x, y));
@@ -144,7 +144,7 @@ fn fill_holes(mask: &mut [bool], w: usize, h: usize) {
 fn trace_contour(mask: &[bool], w: usize, h: usize) -> Option<Vec<(f32, f32)>> {
     // 各隅 → そこから出る境界エッジの終点一覧（無向・両端に記録）
     let mut adj: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
-    let mut add = |a: (usize, usize), b: (usize, usize), adj: &mut HashMap<(usize, usize), Vec<(usize, usize)>>| {
+    let add = |a: (usize, usize), b: (usize, usize), adj: &mut HashMap<(usize, usize), Vec<(usize, usize)>>| {
         adj.entry(a).or_default().push(b);
         adj.entry(b).or_default().push(a);
     };
@@ -230,10 +230,9 @@ fn simplify(pts: &[(f32, f32)], eps: f32) -> Vec<(f32, f32)> {
         if len2 <= 0.0 {
             return ((p.0 - a.0).powi(2) + (p.1 - a.1).powi(2)).sqrt();
         }
-        let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0);
-        // 叉積の絶対値 / 線分長
+        // 叉積の絶対値 / 線分長 = 点と線分の距離
         let cross = dx * (p.1 - a.1) - dy * (p.0 - a.0);
-        (cross.abs() / len2.sqrt()).max(0.0)
+        cross.abs() / len2.sqrt()
     }
     fn rdp(pts: &[(f32, f32)], eps: f32, out: &mut Vec<(f32, f32)>) {
         let first = pts[0];
