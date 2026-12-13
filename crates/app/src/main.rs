@@ -12,16 +12,16 @@ use std::{
 use std::sync::mpsc::TryRecvError;
 
 use gpui::{
-    actions, anchored, deferred, div, img, App, Application, Bounds, ClickEvent, Context,
-    DragMoveEvent, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Point, Pixels, Render, RenderImage,
-    ScrollHandle, ScrollWheelEvent, SharedString, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, prelude::*, px, rgb, rgba, size,
+    actions, anchored, deferred, div, img, AnyElement, App, Application, Bounds, ClickEvent,
+    Context, DragMoveEvent, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Point, Pixels,
+    Render, RenderImage, ScrollHandle, ScrollWheelEvent, SharedString, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, prelude::*, px, rgb, rgba, size,
 };
 use model::book::{Book, PageId};
 use model::export::{
     ExportError, ExportFormat, ExportImageFormat, ExportOptions, FreezeResult,
-    compute_align_shifts, compute_freeze, export_book_snapshot,
+    compute_align_shifts, compute_freeze, export_book_snapshot, freeze_page_now,
 };
 use model::load::{load_book_from, load_book_from_args};
 use model::deskew::{estimate_horiz_line_y, estimate_horiz_line_y_near, estimate_line_angle, straighten_degrees};
@@ -738,6 +738,11 @@ impl SpreadWindow {
         self.book.pages().get(index).map(|p| p.id())
     }
 
+    /// ページ index が凍結（ロック）状態か。凍結ページは編集を拒否される。
+    fn is_frozen(&self, index: usize) -> bool {
+        self.book.pages().get(index).is_some_and(|p| p.is_frozen())
+    }
+
     /// PageId からページ index を求める（構造変更後の再正規化用）。
     fn index_of_page(&self, id: PageId) -> Option<usize> {
         self.book.pages().iter().position(|p| p.id() == id)
@@ -1038,6 +1043,7 @@ impl SpreadWindow {
     /// 一括適用を開始する: 事前に組み立てた ops をチャンク単位で適用しながら進捗と
     /// 画面ロックを出す。適用（履歴追記）自体は軽いのでメインスレッドで行い、
     /// 重い再合成はフレーム側の差分レンダリングが担う。ops が空なら何もしない。
+    /// 凍結（ロック）中のページの ops はここで除外し、スキップ件数を完了メッセージへ反映する。
     fn start_batch(
         &mut self,
         cx: &mut Context<Self>,
@@ -1050,9 +1056,38 @@ impl SpreadWindow {
         if self.batch.is_some() || ops.is_empty() {
             return;
         }
+        // 凍結（ロック）ページを除く（編集は拒否されるため、ops 側で先に除外して
+        // 件数を正確に報告する）
+        let mut frozen = 0;
+        let editable: Vec<(PageId, EditOp)> = ops
+            .into_iter()
+            .filter_map(|(id, op)| {
+                if self.book.page(id).is_some_and(|p| p.is_frozen()) {
+                    frozen += 1;
+                    None
+                } else {
+                    Some((id, op))
+                }
+            })
+            .collect();
+        if editable.is_empty() {
+            // 全部が凍結だったときは適用せずに案内する
+            if frozen > 0 {
+                self.status = Some(
+                    "対象ページはすべて凍結（ロック）されています（凍結を戻してから適用してください）"
+                        .to_string(),
+                );
+                cx.notify();
+            }
+            return;
+        }
+        let mut done_message = done_message;
+        if frozen > 0 {
+            done_message.push_str(&format!("（凍結 {frozen} ページはロックのためスキップ）"));
+        }
         self.batch = Some(BatchJob {
             label: label.to_string(),
-            ops,
+            ops: editable,
             next: 0,
             applied: 0,
             done_message,
@@ -1065,15 +1100,21 @@ impl SpreadWindow {
         .detach();
     }
 
-    /// 適用範囲へ操作を一括適用（回転・デスキュー・レベル・ノイズ・地色統一用）
+    /// 適用範囲へ操作を一括適用（回転・デスキュー・レベル・ノイズ・地色統一用）。
+    /// 凍結（ロック）ページは対象外となり、スキップ件数をステータスへ報告する
     fn apply_scoped(&mut self, op: EditOp) {
         let ids = self.scope_indices();
         if ids.is_empty() {
             return;
         }
+        let frozen = ids.iter().filter(|&&i| self.is_frozen(i)).count();
         let label = op.label();
         self.apply_to_pages(&ids, op);
-        self.status = Some(format!("{}・{}を適用", self.scope_label(), label));
+        let mut msg = format!("{}・{}を適用", self.scope_label(), label);
+        if frozen > 0 {
+            msg.push_str(&format!("（凍結 {frozen} ページはロックのためスキップ）"));
+        }
+        self.status = Some(msg);
     }
 
     /// 「一括適用」ボタン: 現在選択中のツールの適用操作を、チェック ON ページへ適用する。
@@ -1692,6 +1733,15 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     /// （見開き表示でも他ページには及ばない。地色統一と同じ「選択したページのみ」の原則）。
     fn apply_spot(&mut self, anchor: usize, x: u32, y: u32, cx: &mut Context<Self>) {
         let Some(aid) = self.page_at(anchor) else { return };
+        // 凍結（ロック）中のページは編集できない
+        if self.is_frozen(anchor) {
+            self.status = Some(format!(
+                "p.{} は凍結（ロック）されているため編集できません（凍結を戻すか別のページへ）",
+                anchor + 1
+            ));
+            cx.notify();
+            return;
+        }
         let (aw, ah) = self.page_render_dims(aid);
         let fx = x as f32 / aw.max(1) as f32;
         let fy = y as f32 / ah.max(1) as f32;
@@ -3146,6 +3196,41 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         cx.notify();
     }
 
+    /// 単ページ凍結（右クリック コンテキストメニュー用・同期）。
+    /// 現在の編集結果を元バイト列と同じ形式で焼き込み、以後の編集をロックする。
+    fn freeze_one(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.ctx_menu = None;
+        let Some(id) = self.page_at(page) else { return };
+        if freeze_page_now(&mut self.book, id) {
+            self.images.clear();
+            self.render_dims.clear();
+            self.thumbs.clear();
+            self.status = Some(format!(
+                "p.{} を凍結しました（ロック中・編集するには凍結を戻す）",
+                page + 1
+            ));
+        } else {
+            self.status = Some(format!("p.{} は凍結する履歴がありません", page + 1));
+        }
+        cx.notify();
+    }
+
+    /// 単ページ凍結解除（右クリック コンテキストメニュー用）。凍結レイヤーが 1 つ戻り、
+    /// 履歴ごと復元されて編集できるようになる。
+    fn unfreeze_one(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.ctx_menu = None;
+        let Some(id) = self.page_at(page) else { return };
+        if self.book.page_mut(id).is_some_and(|p| p.unfreeze()) {
+            self.images.clear();
+            self.render_dims.clear();
+            self.thumbs.clear();
+            self.status = Some(format!("p.{} の凍結を戻しました（編集可）", page + 1));
+        } else {
+            self.status = Some(format!("p.{} は凍結されていません", page + 1));
+        }
+        cx.notify();
+    }
+
     // ---- 書き出し ----
 
     /// 既定の書き出し先。読み込み元ディレクトリの隣に <title>_mihiraki.cbz|.epub を置く。
@@ -3830,6 +3915,7 @@ async fn poll_align_detect(
                     this.align_detect = None;
                     let mut ops = Vec::new();
                     let mut edited = 0;
+                    let mut frozen = 0;
                     for (index, dy) in &shifts {
                         let Some(&page_rev) = revisions.get(*index) else { continue };
                         let Some(id) = this.page_at(*index) else { continue };
@@ -3837,12 +3923,19 @@ async fn poll_align_detect(
                             edited += 1;
                             continue;
                         }
+                        // 検出中に凍結されたページは対象外（ロック）
+                        if this.book.pages().get(*index).is_some_and(|p| p.is_frozen()) {
+                            frozen += 1;
+                            continue;
+                        }
                         ops.push((id, EditOp::AlignShift { dy: *dy }));
                     }
                     // 検出できなかった・すでに揃っているページ（検出ジョブの結果に含まれない）
                     let undetected = targets.len().saturating_sub(shifts.len());
                     if ops.is_empty() {
-                        this.status = Some(if undetected > 0 {
+                        this.status = Some(if frozen > 0 {
+                            format!("整列できるページがありません（凍結 {frozen} ページはロックのためスキップ）")
+                        } else if undetected > 0 {
                             format!(
                                 "整列できるページがありません（{undetected} ページは直線が検出できないかすでに揃っています）"
                             )
@@ -3854,6 +3947,11 @@ async fn poll_align_detect(
                     }
                     let n = ops.len();
                     let mut done_message = format!("チェック {n} ページ・縦整列を適用");
+                    if frozen > 0 {
+                        done_message.push_str(&format!(
+                            "（凍結 {frozen} ページはロックのためスキップ）"
+                        ));
+                    }
                     if undetected > 0 {
                         done_message.push_str(&format!(
                             "（{undetected} ページは直線が検出できないかすでに揃っておりスキップ）"
@@ -4381,12 +4479,62 @@ fn menu_separator() -> impl IntoElement {
     div().h(px(1.0)).my_1().mx_2().bg(rgb(0x000000))
 }
 
-/// ページ一覧の右クリック コンテキストメニュー（基準設定 / 複製 / 削除）。
-/// `deferred(anchored().position(カーソル位置))` で開く。
+/// ページ一覧の右クリック コンテキストメニュー（基準設定 / 凍結・凍結を戻す / 複製 / 削除）。
+/// `deferred(anchored().position(カーソル位置))` で開く。「凍結」は編集履歴があるページだけ、
+/// 「凍結を戻す」は凍結済みページだけに出る。
 fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     let page = this.ctx_menu.map(|m| m.page).unwrap_or(0);
     let is_basis = this.fit_basis == Some(page);
-    div()
+    let can_freeze = this
+        .book
+        .pages()
+        .get(page)
+        .is_some_and(|p| p.can_freeze() && !p.is_frozen());
+    let can_unfreeze = this.book.pages().get(page).is_some_and(|p| p.can_unfreeze());
+    let mut items: Vec<AnyElement> = Vec::new();
+    items.push(
+        menu_item(
+            "ctx-basis",
+            if is_basis { "このページを基準（解除）" } else { "このページを基準" },
+            "",
+            cx,
+            move |this, _w, cx| {
+                this.do_set_basis(page, cx);
+            },
+        )
+        .into_any_element(),
+    );
+    if can_unfreeze {
+        items.push(menu_separator().into_any_element());
+        items.push(
+            menu_item("ctx-unfreeze", format!("凍結を戻す（p.{}）", page + 1), "", cx, move |this, _w, cx| {
+                this.unfreeze_one(page, cx);
+            })
+            .into_any_element(),
+        );
+    } else if can_freeze {
+        items.push(menu_separator().into_any_element());
+        items.push(
+            menu_item("ctx-freeze", format!("凍結（p.{}）", page + 1), "", cx, move |this, _w, cx| {
+                this.freeze_one(page, cx);
+            })
+            .into_any_element(),
+        );
+    }
+    items.push(menu_separator().into_any_element());
+    items.push(
+        menu_item("ctx-dup", format!("複製（p.{}）", page + 1), "", cx, move |this, _w, cx| {
+            this.do_duplicate(page, cx);
+        })
+        .into_any_element(),
+    );
+    items.push(
+        menu_item("ctx-del", "削除", "", cx, move |this, _w, cx| {
+            this.do_delete(page, cx);
+        })
+        .into_any_element(),
+    );
+    let mut panel = div()
         .occlude()
         .flex()
         .flex_col()
@@ -4396,23 +4544,11 @@ fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         .bg(rgb(BG_PANEL))
         .border_1()
         .border_color(rgb(0x000000))
-        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation())
-        .child(menu_item(
-            "ctx-basis",
-            if is_basis { "このページを基準（解除）" } else { "このページを基準" },
-            "",
-            cx,
-            move |this, _w, cx| {
-                this.do_set_basis(page, cx);
-            },
-        ))
-        .child(menu_separator())
-        .child(menu_item("ctx-dup", format!("複製（p.{}）", page + 1), "", cx, move |this, _w, cx| {
-            this.do_duplicate(page, cx);
-        }))
-        .child(menu_item("ctx-del", "削除", "", cx, move |this, _w, cx| {
-            this.do_delete(page, cx);
-        }))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation());
+    for item in items {
+        panel = panel.child(item);
+    }
+    panel
 }
 
 /// ヘルプ: ショートカット一覧（モーダル）。パネル外クリック・Esc・✕ で閉じる。
@@ -5169,7 +5305,13 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         let Some(id) = this.page_at(i) else { continue };
         let current = current_slot.contains(&i);
         let checked = this.checked.get(i).copied().unwrap_or(false);
-        let label = SharedString::from(format!("p.{}", i + 1));
+        // 凍結（ロック）中は背景を琥珀色にし、ラベルに鍵マークを付ける
+        let frozen = this.is_frozen(i);
+        let label = SharedString::from(if frozen {
+            format!("p.{} 🔒", i + 1)
+        } else {
+            format!("p.{}", i + 1)
+        });
         let dragging_from_here = this.drag_from == Some(i);
 
         // ドロップ位置のインジケータ（行 i の前に挿入される場合のみこの行の前に線を引く）
@@ -5204,7 +5346,9 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
             .px_1()
             .py_1()
             .rounded_sm()
-            .bg(rgb(if current {
+            .bg(rgb(if frozen {
+                0x4a3a20
+            } else if current {
                 0x2f4055
             } else if checked {
                 0x2d4a3a
