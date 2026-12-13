@@ -112,15 +112,35 @@ impl Page {
         self.history = history;
     }
 
-    pub fn apply(&mut self, op: EditOp) {
+    /// 凍結（確定・ロック）状態か。凍結済みのページは編集（EditOp 適用・undo/redo）を拒否する。
+    ///
+    /// 判定は「復元可能な凍結レイヤーがある」こと。凍結後に編集を拒否するため、
+    /// ロック下でレイヤーが追加されることはなく、`freeze_layers` の有無が
+    /// 「凍結済み」の一貫した指標になる（旧 .miho の複数レイヤーも save/load で再現される）。
+    pub fn is_frozen(&self) -> bool {
+        !self.freeze_layers.is_empty()
+    }
+
+    /// 編集を適用する。凍結（ロック）中のページは拒否して false。
+    pub fn apply(&mut self, op: EditOp) -> bool {
+        if self.is_frozen() {
+            return false;
+        }
         self.history.apply(op);
+        true
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.is_frozen() {
+            return false;
+        }
         self.history.undo()
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.is_frozen() {
+            return false;
+        }
         self.history.redo()
     }
 
@@ -187,6 +207,8 @@ impl Page {
 
     /// 凍結: 現在の (元画像, バイト列, 履歴) をレイヤーへ退避し、焼き込み結果へ差し替える。
     /// 履歴が空（適用中の操作なし）なら何もせず false。
+    /// 凍結後は [`Page::is_frozen`] となり編集が拒否されるため、通常は 1 レイヤーのみ
+    /// （旧 .miho の複数レイヤーは add_freeze_layer 経由で復元され、LIFO で戻る）。
     pub fn freeze_with(&mut self, new_source: DynamicImage, new_bytes: Option<Vec<u8>>) -> bool {
         if self.history.applied().is_empty() {
             return false;
@@ -381,13 +403,10 @@ impl Book {
         true
     }
 
-    /// 単ページへの操作適用。
+    /// 単ページへの操作適用。凍結（ロック）中のページは拒否して false。
     pub fn apply_op(&mut self, id: PageId, op: EditOp) -> bool {
         match self.page_mut(id) {
-            Some(page) => {
-                page.apply(op);
-                true
-            }
+            Some(page) => page.apply(op),
             None => false,
         }
     }
@@ -685,6 +704,37 @@ mod tests {
         assert!(!book.page(id).unwrap().can_unfreeze());
     }
 
+    /// 凍結（ロック）中のページは編集を拒否し、凍結を戻すと履歴ごと復元されて編集できる。
+    /// 元バイト列（JPEG）も保持される。
+    #[test]
+    fn freeze_locks_page_until_unfreeze_and_preserves_bytes() {
+        let mut book = Book::new("t");
+        let mut jpeg = Vec::new();
+        page_img(6, 6, [9, 9, 9])
+            .write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let id = book.add_page_with_bytes(page_img(6, 6, [9, 9, 9]), jpeg.clone());
+        assert!(book.apply_op(id, EditOp::Rotate { quarter_turns: 1 }));
+        let first_render = book.page(id).unwrap().render();
+        assert!(book.page_mut(id).unwrap().freeze_with(first_render, None));
+        assert!(book.page(id).unwrap().is_frozen());
+
+        // 凍結後は編集（適用・undo）を拒否する
+        assert!(!book.apply_op(id, EditOp::Rotate { quarter_turns: 1 }));
+        assert!(!book.undo(id));
+        assert_eq!(book.page(id).unwrap().history().applied().len(), 0);
+
+        // 凍結を戻すと履歴ごと復元され、編集も再び可能になる
+        assert!(book.page_mut(id).unwrap().unfreeze());
+        assert!(!book.page(id).unwrap().is_frozen());
+        assert_eq!(book.page(id).unwrap().history().applied().len(), 1);
+        assert_eq!(book.page(id).unwrap().source_bytes().unwrap(), jpeg);
+        assert!(book.apply_op(id, EditOp::Rotate { quarter_turns: 1 }));
+        assert_eq!(book.page(id).unwrap().history().applied().len(), 2);
+    }
+
+    /// 旧 .miho の複数レイヤー（凍結→編集→凍結）は add_freeze_layer 経由で復元され、
+    /// LIFO で unfreeze できる（load 互換パスと同じ）。
     #[test]
     fn freeze_layers_are_lifo_and_preserve_bytes() {
         let mut book = Book::new("t");
@@ -694,16 +744,20 @@ mod tests {
             .unwrap();
         let id = book.add_page_with_bytes(page_img(6, 6, [9, 9, 9]), jpeg.clone());
         book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
-        let first_render = book.page(id).unwrap().render();
-        assert!(book.page_mut(id).unwrap().freeze_with(first_render, None));
-        book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
-        let second_render = book.page(id).unwrap().render();
-        assert!(book.page_mut(id).unwrap().freeze_with(second_render, None));
+        let first = book.page(id).unwrap().render();
+        assert!(book.page_mut(id).unwrap().freeze_with(first.clone(), None));
+        // 旧仕様を模して 2 つ目のレイヤーを直接積む（ロック後の apply は拒否されるため
+        // レイヤー追加は復元パス（load）と同じ add_freeze_layer を使う）
+        let second = book.page(id).unwrap().render();
+        let hist = book.page(id).unwrap().history().clone();
+        book.page_mut(id)
+            .unwrap()
+            .add_freeze_layer(second.clone(), None, hist);
         assert_eq!(book.page(id).unwrap().freeze_layers().len(), 2);
 
-        // LIFO: 1 回目は 2 つ目のレイヤー（2 回目の凍結前の状態）
+        // LIFO: 1 回目は 2 つ目のレイヤー（2 回目の凍結前の状態 = 履歴空）
         assert!(book.page_mut(id).unwrap().unfreeze());
-        assert_eq!(book.page(id).unwrap().history().applied().len(), 1);
+        assert_eq!(book.page(id).unwrap().history().applied().len(), 0);
         assert!(book.page(id).unwrap().can_unfreeze());
         // 2 回目で最初のレイヤーへ戻る（元バイト列も復元される）
         assert!(book.page_mut(id).unwrap().unfreeze());
@@ -711,6 +765,7 @@ mod tests {
         assert_eq!(page.history().applied().len(), 1);
         assert_eq!(page.source_bytes().unwrap(), jpeg);
         assert!(!page.can_unfreeze());
+        assert!(!page.is_frozen());
     }
 
     #[test]

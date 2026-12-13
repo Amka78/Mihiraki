@@ -17,6 +17,7 @@ use std::{
 
 use rayon::prelude::*;
 use image::DynamicImage;
+use crate::book::PageId;
 use zip::{
     write::SimpleFileOptions,
     CompressionMethod, ZipWriter,
@@ -312,6 +313,32 @@ pub fn compute_freeze(
         progress(done, total);
     }
     Ok(results)
+}
+
+/// 単ページ凍結（右クリック コンテキストメニュー用・同期）。現在の編集結果を
+/// 元バイト列と同じ形式（判定不可は PNG）で再エンコードし、`freeze_with` で source を
+/// 焼き込み履歴を空にする。履歴が空・ページが無い・凍結済みは false。
+/// 1 ページだけなのでレンダリング + エンコードを同期で行う（一括は compute_freeze）。
+pub fn freeze_page_now(book: &mut Book, id: PageId) -> bool {
+    let Some(img) = book.render_page(id).cloned() else {
+        return false;
+    };
+    let bytes = book
+        .page(id)
+        .and_then(|p| p.source_bytes())
+        .map(|b| freeze_image_format(b))
+        .unwrap_or(ExportImageFormat::Png);
+    let bytes = encode_image(
+        &img,
+        &ExportOptions {
+            format: ExportFormat::Cbz,
+            image_format: bytes,
+            ..ExportOptions::default()
+        },
+    );
+    book.page_mut(id)
+        .map(|p| p.freeze_with(img, Some(bytes)))
+        .unwrap_or(false)
 }
 
 /// 凍結結果の再エンコード形式。元バイト列と同じ形式を使い、

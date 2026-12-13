@@ -376,10 +376,12 @@ mod tests {
         book.apply_op(a, EditOp::Rotate { quarter_turns: 1 });
         let first = book.page(a).unwrap().render();
         assert!(book.page_mut(a).unwrap().freeze_with(first, None));
-        // 凍結後にさらに編集 → 2 つ目のレイヤー
-        book.apply_op(a, EditOp::Rotate { quarter_turns: 1 });
+        // 凍結後は編集（ロック）される
+        assert!(!book.apply_op(a, EditOp::Rotate { quarter_turns: 1 }));
+        // 旧仕様の 2 レイヤー（凍結→編集→凍結）は復元パスと同じ add_freeze_layer で再現
         let second = book.page(a).unwrap().render();
-        assert!(book.page_mut(a).unwrap().freeze_with(second, None));
+        let hist = book.page(a).unwrap().history().clone();
+        book.page_mut(a).unwrap().add_freeze_layer(second, None, hist);
         assert_eq!(book.page(a).unwrap().freeze_layers().len(), 2);
 
         let dir = tempfile::tempdir().unwrap();
@@ -389,8 +391,9 @@ mod tests {
         let (mut loaded, _) = load_project(&path).unwrap();
         // レイヤーが復元され、unfreeze で最後のレイヤーから順に戻る
         assert_eq!(loaded.pages()[0].freeze_layers().len(), 2);
+        assert!(loaded.pages()[0].is_frozen());
         assert!(loaded.page_mut(a).unwrap().unfreeze());
-        assert_eq!(loaded.pages()[0].history().applied().len(), 1);
+        assert_eq!(loaded.pages()[0].history().applied().len(), 0);
         assert!(loaded.page_mut(a).unwrap().unfreeze());
         let page = loaded.pages()[0].id();
         // 元状態（source 6x8・履歴 1 件）が完全に戻る。履歴を適用すると 8x6
@@ -401,6 +404,9 @@ mod tests {
             (8, 6)
         );
         assert!(!loaded.pages()[0].can_unfreeze());
+        // 解除後は編集も可能になる
+        assert!(loaded.apply_op(a, EditOp::Rotate { quarter_turns: 1 }));
+        assert_eq!(loaded.pages()[0].history().applied().len(), 2);
     }
 
     #[test]
