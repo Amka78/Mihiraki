@@ -64,6 +64,9 @@ pub fn estimate_horiz_line_y(
 /// 矩形の縦位置は使わず「ref_y ± この値」の帯で探す。
 pub const ALIGN_SEARCH_BAND: f32 = 0.1;
 
+/// 湾曲補正: 縦位置の検出に使うサンプル列数（正規化矩形を横方向へこの数だけ分割する）。
+pub const CURVE_SAMPLES: usize = 16;
+
 /// 縦位置整列の対象ページ検出: x0..x1（正規化）と ref_y ± [`ALIGN_SEARCH_BAND`] の帯から、
 /// **ref_y に最も近い** ほぼ水平な直線の縦位置（画像全体の高さで正規化 0..1）を返す。
 ///
@@ -94,6 +97,163 @@ pub fn estimate_horiz_line_y_near(
                 .unwrap()
         })
         .map(|(y, _)| y)
+}
+
+/// 湾曲補正: 指定矩形（正規化座標）内の線を横方向へ分割し、**分割列ごとの線の縦位置**を
+/// 返す（綴じ側の反りなどで線が上下に曲がっているとき、その曲がりの形状を表す）。
+///
+/// 2 パスで検出する:
+/// 1. 各列を矩形全体の縦範囲で検査し、列内で最もエッジの多い行（= 線）を拾って
+///    中央値を代表の高さ（y_center）とする（曲線は行が分散するため、Hough の
+///    min_vote（画像対角線基準）では拾えない。列 1D の行ヒストグラム*を使う）。
+/// 2. y_center ± [`ALIGN_SEARCH_BAND`] の帯に絞ってもう一度各列を検査し、
+///    帯内の線の縦位置を返す（他の行を拾いづらくする）。
+///
+/// 一部の列で検出できなかった場合は前後の検出値から線形補間し、3 点移動平均で
+/// 平滑化する。全列で検出できなかった・補間なしで検出可能な列が 3 未満なら None。
+/// 返り値は長さ [`CURVE_SAMPLES`] の正規化縦位置（0..1・ページ高基準）。
+pub fn estimate_line_curve(
+    img: &DynamicImage,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+) -> Option<Vec<f32>> {
+    let (iw, ih) = (img.width(), img.height());
+    if iw == 0 || ih == 0 || y1 <= y0 {
+        return None;
+    }
+    let n = CURVE_SAMPLES;
+    let cols_x: Vec<(f32, f32)> = (0..n)
+        .map(|i| {
+            let sx = x0 + (x1 - x0) * i as f32 / n as f32;
+            let ex = x0 + (x1 - x0) * (i + 1) as f32 / n as f32;
+            (sx.min(ex), sx.max(ex))
+        })
+        .collect();
+
+    // パス 1: 各列で矩形全体の縦範囲の最強行を検出 → 中央値を代表の高さにする
+    let pass1: Vec<Option<f32>> = cols_x
+        .iter()
+        .map(|&(sx, ex)| column_line_y(img, sx, y0, ex, y1))
+        .collect();
+    let mut known: Vec<f32> = pass1.iter().flatten().copied().collect();
+    if known.is_empty() {
+        return None;
+    }
+    known.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let y_center = known[known.len() / 2];
+
+    // パス 2: y_center ± 帯に絞って各列の線を検出（別の行を拾わないように）
+    let (y0b, y1b) = (
+        (y_center - ALIGN_SEARCH_BAND).max(0.0),
+        (y_center + ALIGN_SEARCH_BAND).min(1.0),
+    );
+    if y1b <= y0b {
+        return None;
+    }
+    let mut ys: Vec<Option<f32>> = Vec::with_capacity(n);
+    let mut found = 0usize;
+    for &(sx, ex) in &cols_x {
+        if let Some(y) = column_line_y(img, sx, y0b, ex, y1b) {
+            ys.push(Some(y));
+            found += 1;
+        } else {
+            ys.push(None);
+        }
+    }
+    if found == 0 {
+        return None;
+    }
+    // 補間なしで検出できた列が少なすぎる場合は信頼できない
+    if found < 3 {
+        return None;
+    }
+    Some(fill_curve_samples(&ys))
+}
+
+/// 列（狭い縦帯）内の水平線の縦位置を、Canny エッジの「行ごとのエッジ数のピーク行」で
+/// 推定して返す（正規化 0..1）。Hough は列が狭いと r ビンへの投票が分散して
+/// min_vote（画像対角線基準）を下回るため、列の検出には行ヒストグラムを使う。
+/// 最もエッジの多い行が [`CURVE_COL_MIN_EDGE_PIXELS`] 未満なら None（線なし）。
+fn column_line_y(img: &DynamicImage, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<f32> {
+    let (iw, ih) = (img.width(), img.height());
+    let px0 = (x0 * iw as f32).clamp(0.0, (iw - 1) as f32) as u32;
+    let px1 = (x1 * iw as f32).clamp(0.0, (iw - 1) as f32) as u32;
+    let py0 = (y0 * ih as f32).clamp(0.0, (ih - 1) as f32) as u32;
+    let py1 = (y1 * ih as f32).clamp(0.0, (ih - 1) as f32) as u32;
+    let (cw, ch) = (px1 - px0 + 1, py1 - py0 + 1);
+    if cw < 2 || ch < 2 {
+        return None;
+    }
+    let crop = img
+        .crop_imm(px0, py0, cw, ch)
+        .to_luma8();
+    let edges = imageproc::edges::canny(&crop, CANNY_LOW, CANNY_HIGH);
+    // 行ごとのエッジ数（3 点移動平均で平滑化）の最大行
+    let mut counts = vec![0u32; ch as usize];
+    for y in 0..ch as usize {
+        let mut c = 0u32;
+        for x in 0..cw as usize {
+            if edges.get_pixel(x as u32, y as u32)[0] > 0 {
+                c += 1;
+            }
+        }
+        counts[y] = c;
+    }
+    let smooth: Vec<f32> = (0..ch as usize)
+        .map(|y| {
+            let a = counts[y.saturating_sub(1)] as f32;
+            let b = counts[y] as f32;
+            let c = counts[(y + 1).min(ch as usize - 1)] as f32;
+            (a + b + c) / 3.0
+        })
+        .collect();
+    let (best, best_row) = smooth
+        .iter()
+        .enumerate()
+        .fold((0.0f32, 0usize), |(best, best_row), (y, &v)| {
+            if v > best {
+                (v, y)
+            } else {
+                (best, best_row)
+            }
+        });
+    if best < CURVE_COL_MIN_EDGE_PIXELS as f32 {
+        return None;
+    }
+    Some(((py0 as f32 + best_row as f32).clamp(0.0, ih.saturating_sub(1) as f32) / ih as f32).clamp(0.0, 1.0))
+}
+
+/// 列内線検出の最小エッジ数（狭い列でも 1 本の実線なら十分なエッジが立つ）。
+const CURVE_COL_MIN_EDGE_PIXELS: u32 = 6;
+
+/// `ys` の `None` を前後の `Some` から線形補間し、3 点移動平均で平滑化した列を返す。
+fn fill_curve_samples(ys: &[Option<f32>]) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(ys.len());
+    for (i, v) in ys.iter().enumerate() {
+        let val = match v {
+            Some(v) => *v,
+            None => {
+                let left = (0..i).rev().find_map(|j| ys[j].map(|y| (j, y)));
+                let right = (i + 1..ys.len()).find_map(|j| ys[j].map(|y| (j, y)));
+                match (left, right) {
+                    (Some((lj, ly)), Some((rj, ry))) => {
+                        ly + (ry - ly) * (i - lj) as f32 / (rj - lj) as f32
+                    }
+                    (Some((_, y)), None) | (None, Some((_, y))) => y,
+                    (None, None) => 0.0,
+                }
+            }
+        };
+        out.push(val);
+    }
+    // 3 点移動平均（両端はそのまま）
+    let orig = out.clone();
+    for i in 1..out.len().saturating_sub(1) {
+        out[i] = (orig[i - 1] + orig[i] + orig[i + 1]) / 3.0;
+    }
+    out
 }
 
 /// 指定矩形（正規化座標）内のほぼ水平な直線の「線中心」候補を列挙する。
@@ -553,5 +713,67 @@ mod tests {
         let ref_y = 0.35;
         let y = estimate_horiz_line_y_near(&img, 0.0, 1.0, ref_y).unwrap();
         assert!((y - 130.0 / 360.0).abs() <= 0.01, "y={y}");
+    }
+
+    /// 曲線検出: 綴じ側の反りを模した「緩やかな弧」（y = 180 + 15*cos(2πx/500)、
+    /// 振幅 30px = ページ高さの ±4%）を列ごとの縦位置として検出する。
+    /// 曲線を検出 → dy（平均高さへのシフト）を適用 → 再検出で縦位置が揃うこと。
+    #[test]
+    fn detects_curved_line_and_flattens_with_warp() {
+        // 500x360 に緩やかな弧の罫線を区間を繋いで描く
+        let w = 500u32;
+        let h = 360u32;
+        let mut img = ImageBuffer::from_pixel(w, h, Rgb([255u8, 255, 255]));
+        let steps = 200usize;
+        for i in 0..steps {
+            let x0 = i as f32 / steps as f32 * w as f32;
+            let x1 = (i + 1) as f32 / steps as f32 * w as f32;
+            let y0 = 180.0 + 15.0 * (2.0 * PI * x0 / w as f32).cos();
+            let y1 = 180.0 + 15.0 * (2.0 * PI * x1 / w as f32).cos();
+            draw_line_segment_mut(&mut img, (x0, y0), (x1, y1), Rgb([0u8, 0, 0]));
+        }
+        let img = DynamicImage::ImageRgb8(img);
+
+        // 縦の範囲は弧全体を覆う（0.3..0.7）
+        let ys = estimate_line_curve(&img, 0.0, 0.3, 1.0, 0.7).unwrap();
+        assert_eq!(ys.len(), CURVE_SAMPLES);
+        // 中央列（弧の頂上: y≈165 → ページ上の方）が両端（y≈195）より小さい y になる
+        let mid = ys[ys.len() / 2];
+        let ends = (ys.first().unwrap() + ys.last().unwrap()) / 2.0;
+        assert!(mid < ends - 0.01, "mid={mid} ends={ends}");
+
+        // 平均高さへ揃える dy を適用 → 再検出で縦位置が揃う（分散が小さい）
+        let mean = ys.iter().sum::<f32>() / ys.len() as f32;
+        let dy: Vec<f32> = ys.iter().map(|y| mean - y).collect();
+        let mut img2 = img.clone();
+        crate::ops::EditOp::WarpV { dy }.apply(&mut img2);
+        let ys2 = estimate_line_curve(&img2, 0.0, 0.4, 1.0, 0.6).unwrap();
+        let mean2 = ys2.iter().sum::<f32>() / ys2.len() as f32;
+        let variance: f32 = ys2.iter().map(|y| (y - mean2).powi(2)).sum::<f32>() / ys2.len() as f32;
+        assert!(
+            variance < 1e-4,
+            "平直後の分散 {variance}（ys2={ys2:?}）"
+        );
+    }
+
+    /// 曲線検出: ほぼ水平な線は平坦な縦位置列として返る。
+    #[test]
+    fn detects_straight_line_as_flat_curve() {
+        let img = panel_with_line(500, 360, (10.0, 100.0), (490.0, 100.0));
+        let ys = estimate_line_curve(&img, 0.0, 0.1, 1.0, 0.6).unwrap();
+        let mean = ys.iter().sum::<f32>() / ys.len() as f32;
+        let variance: f32 = ys.iter().map(|y| (y - mean).powi(2)).sum::<f32>() / ys.len() as f32;
+        assert!(variance < 1e-4, "分散 {variance}");
+        // 曲線は線の高さ（100/360）付近
+        assert!((mean - 100.0 / 360.0).abs() <= 0.02, "mean={mean}");
+    }
+
+    /// 曲線検出: 空白画像は None（線が無い）。
+    #[test]
+    fn no_curve_on_blank() {
+        let img = panel_with_line(500, 360, (10.0, 100.0), (490.0, 100.0));
+        // 線の無い領域（下端の帯）だけを指定する
+        let ys = estimate_line_curve(&img, 0.0, 0.7, 1.0, 0.95);
+        assert!(ys.is_none());
     }
 }

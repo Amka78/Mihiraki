@@ -60,7 +60,19 @@ pub enum EditOp {
     /// dy は正規化座標（-1..1、正 = 内容を下方向へ移動 = 上端に白帯ができる）。
     /// キャンバスサイズは元と同じ（シフトではみ出した部分は切り捨て）。
     AlignShift { dy: f32 },
+    /// 湾曲補正: 綴じ側の反りで曲がった線を水平に直す。
+    /// 検出した「列ごとのシフト」（正規化 -1..1、正 = 内容を下方向へシフト）を持ち、
+    /// 適用時に各画素列をその量だけ上下に動かす（列間は幅へ線形補間）。
+    /// キャンバスサイズは元と同じ（はみ出した部分は切り捨て・空いた側は白）。
+    /// シフトは高さの ±[`WARP_MAX_SHIFT`] でクランプされる。
+    WarpV {
+        /// 列ごとのシフト（正規化・長さは任意。適用時に画素列へ線形補間）
+        dy: Vec<f32>,
+    },
 }
+
+/// 湾曲補正のシフト上限（高さの 20%。これを超えるシフトは検出ミスとみなしてクランプ）。
+pub const WARP_MAX_SHIFT: f32 = 0.2;
 
 /// 隙間埋めの塗る向き。FillRight = 帯の左端（内容側）の色を右方向へ複製、
 /// FillLeft = 帯の右端（内容側）の色を左方向へ複製。
@@ -92,6 +104,10 @@ impl EditOp {
             }
             EditOp::GapFill { .. } => "隙間埋め".to_string(),
             EditOp::AlignShift { dy } => format!("縦整列 {:+.1}%", dy * 100.0),
+            EditOp::WarpV { dy, .. } => {
+                let max = dy.iter().map(|d| d.abs()).fold(0.0f32, f32::max);
+                format!("湾曲補正（最大 {:+.1}%）", max * 100.0)
+            }
         }
     }
 
@@ -159,6 +175,7 @@ impl EditOp {
                 apply_gap_fill(img, *x0, *y0, *x1, *y1, *dir);
             }
             EditOp::AlignShift { dy } => apply_align_shift(img, *dy),
+            EditOp::WarpV { dy } => apply_warp_v(img, dy),
         }
     }
 }
@@ -493,6 +510,59 @@ fn apply_align_shift(img: &mut DynamicImage, dy: f32) {
         }
     }
     *img = DynamicImage::ImageRgba8(rgba);
+}
+
+/// 湾曲補正: 各画素列を dy（列ごと・正規化・正 = 下方向）だけ上下にシフトする。
+/// dy の長さは任意で、画素列位置へ線形補間する。列と列の間はそのまま垂直に動かす
+/// （綴じ側の反りで曲がった線を、各列のシフトで水平な一直線へ揃える）。
+/// キャンバスサイズは不変・はみ出した部分は切り捨て・空いた側は白で埋める。
+/// シフトは高さの ±[`WARP_MAX_SHIFT`] にクランプする（検出ミスでの極端な変形を防ぐ）。
+fn apply_warp_v(img: &mut DynamicImage, dy: &[f32]) {
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 || dy.is_empty() {
+        return;
+    }
+    // 列ごとのシフト量（正規化 → ピクセル・整数）。全 0 なら何もしない
+    let n = dy.len();
+    let shifts: Vec<i64> = (0..w)
+        .map(|x| {
+            let t = if w <= 1 {
+                0.0
+            } else {
+                x as f32 / (w - 1) as f32 * (n.max(1) - 1) as f32
+            };
+            let i0 = t.floor().clamp(0.0, (n - 1) as f32) as usize;
+            let i1 = (i0 + 1).min(n - 1);
+            let frac = t - i0 as f32;
+            let d = dy[i0] * (1.0 - frac) + dy[i1] * frac;
+            (d.clamp(-WARP_MAX_SHIFT, WARP_MAX_SHIFT) * h as f32).round() as i64
+        })
+        .collect();
+    if shifts.iter().all(|&s| s == 0) {
+        return;
+    }
+    // 出力を白で初期化し、各列を対応するシフト位置へコピーする（列方向のコピーなので
+    // copy_within は使えず、列ごとに y を走査してコピーする）
+    let src = img.to_rgba8();
+    let mut dst = image::RgbaImage::from_pixel(w, h, image::Rgba([255, 255, 255, 255]));
+    let (sw, sh) = src.dimensions();
+    let stride = sw as usize * 4;
+    let sraw: &[u8] = src.as_raw();
+    let draw: &mut [u8] = dst.as_mut();
+    for x in 0..w as usize {
+        let s = shifts[x];
+        let xo = x * 4;
+        for y in 0..sh as usize {
+            let sy = y as i64 - s;
+            if sy < 0 || sy >= sh as i64 {
+                continue; // 白のまま
+            }
+            let si = sy as usize * stride + xo;
+            let di = y * stride + xo;
+            draw[di..di + 4].copy_from_slice(&sraw[si..si + 4]);
+        }
+    }
+    *img = DynamicImage::ImageRgba8(dst);
 }
 
 #[cfg(test)]
@@ -1028,5 +1098,58 @@ mod tests {
         let back: EditOp = serde_json::from_str(&json).unwrap();
         assert_eq!(op, back);
         assert_eq!(back.label(), "縦整列 -12.5%");
+    }
+
+    /// 湾曲補正: dy が列ごとに異なる上下シフトになり、列間は補間される。
+    #[test]
+    fn warp_v_shifts_columns_independently() {
+        // 4x4 のパターン。左半分を下へ 1 行、右半分はそのまま（dy = [0.25, 0.25, 0, 0]）
+        let mut img = pattern(4, 4);
+        EditOp::WarpV {
+            dy: vec![0.25, 0.25, 0.0, 0.0],
+        }
+        .apply(&mut img);
+        let rgb = img.to_rgb8();
+        assert_eq!((rgb.width(), rgb.height()), (4, 4));
+        // 左 2 列: 行 0 は白・行 1 は元の行 0
+        for x in 0..2usize {
+            assert_eq!(rgb.get_pixel(x as u32, 0), &Rgb([255, 255, 255]), "x={x}");
+            assert_eq!(rgb.get_pixel(x as u32, 1)[0], x as u8, "x={x}");
+        }
+        // 右 2 列: 変化なし（元の行 0 が行 0 のまま）
+        for x in 2..4usize {
+            assert_eq!(rgb.get_pixel(x as u32, 0)[0], x as u8, "x={x}");
+        }
+    }
+
+    /// 湾曲補正: 極端な dy は WARP_MAX_SHIFT にクランプされる。
+    #[test]
+    fn warp_v_clamps_large_shift() {
+        let mut img = pattern(4, 16);
+        // dy = 1.0 は ±20%（16 行 × 0.2 = 3.2 → 3 行）にクランプされる
+        EditOp::WarpV { dy: vec![1.0] }.apply(&mut img);
+        let rgb = img.to_rgb8();
+        assert_eq!((rgb.width(), rgb.height()), (4, 16));
+        // 上 3 行は白・4 行目は元の行 0 が来る
+        for x in 0..4u32 {
+            assert_eq!(rgb.get_pixel(x, 0), &Rgb([255, 255, 255]));
+            assert_eq!(rgb.get_pixel(x, 3)[0], x as u8);
+        }
+    }
+
+    #[test]
+    fn warp_v_zero_is_noop_and_serde_roundtrip() {
+        let img = pattern(3, 4);
+        let mut a = img.clone();
+        EditOp::WarpV { dy: vec![0.0; 4] }.apply(&mut a);
+        assert_eq!(a.to_rgb8(), img.to_rgb8());
+
+        let op = EditOp::WarpV {
+            dy: vec![0.05, -0.02, 0.01],
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        let back: EditOp = serde_json::from_str(&json).unwrap();
+        assert_eq!(op, back);
+        assert_eq!(back.label(), "湾曲補正（最大 +5.0%）");
     }
 }

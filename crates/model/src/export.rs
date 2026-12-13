@@ -395,6 +395,51 @@ pub fn compute_align_shifts(
     results
 }
 
+/// 湾曲補正の一括適用: 対象ページそれぞれで基準矩形（x0..x1）・ref_y 近傍の帯から
+/// 線の曲線を検出し、「そのページの線を水平な一直線にする」列ごとのシフト
+/// （dy = 各列の検出高さ - 平均高さ、正規化・列の長さは CURVE_SAMPLES）を返す。
+/// 曲線を検出できたページだけを含める（検出できない・シフト幅 0.5px 未満のページは除く）。
+/// 縦位置整列と同じ「スナップショット + rayon チャンク並列 + 進捗報告」方式。
+pub fn compute_warp_shifts(
+    snapshot: &BookSnapshot,
+    targets: &[usize],
+    x0: f32,
+    x1: f32,
+    ref_y: f32,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Vec<(usize, Vec<f32>)> {
+    let total = targets.len();
+    let chunk = chunk_size();
+    let mut results = Vec::new();
+    let mut done = 0usize;
+    for slice in targets.chunks(chunk) {
+        let batch: Vec<(usize, Vec<f32>)> = slice
+            .par_iter()
+            .filter_map(|&i| {
+                let snap = snapshot.pages.get(i)?;
+                let img = render_snapshot_page(snap).ok()?;
+                let (y0b, y1b) = (
+                    (ref_y - crate::deskew::ALIGN_SEARCH_BAND).max(0.0),
+                    (ref_y + crate::deskew::ALIGN_SEARCH_BAND).min(1.0),
+                );
+                let ys = crate::deskew::estimate_line_curve(&img, x0, y0b, x1, y1b)?;
+                let h = img.height() as f32;
+                let mean = ys.iter().sum::<f32>() / ys.len() as f32;
+                // 各列: 平均高さへ揃えるシフト。0.5px 未満はすでに水平なので含めない
+                let dy: Vec<f32> = ys.iter().map(|y| mean - y).collect();
+                if dy.iter().map(|d| d.abs()).fold(0.0f32, f32::max) * h < 0.5 {
+                    return None;
+                }
+                Some((i, dy))
+            })
+            .collect();
+        done += slice.len();
+        results.extend(batch);
+        progress(done, total);
+    }
+    results
+}
+
 /// 全ページを履歴適用済みの画像として out_path へ書き出す。
 /// 既存ファイルは上書きする。成功時は Ok(())、失敗時は出力先に何も残さない。
 pub fn export_book(
