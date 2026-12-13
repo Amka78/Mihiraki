@@ -348,6 +348,41 @@ impl Book {
         before != self.pages.len()
     }
 
+    /// index 位置のページを中央で左右に分割し、左半分・右半分の 2 ページで置き換える。
+    /// 分割後の各ページは「現在の見た目（履歴適用済み）」の半分を元画像とし、履歴は
+    /// 空で始まる（見た目を焼き込む方式）。読み込み元バイト列は持たないため、
+    /// .miho 保存・書き出しでは PNG フォールバックになる。構造操作なので undo 対象外
+    /// （ページ挿入と同じ扱い）。分割位置は中央固定（奇数幅は左 = w/2、右 = w - w/2）。
+    /// 凍結（ロック）中のページ・index が範囲外・幅 2px 未満は None。
+    /// 戻り値は (左ページの PageId, 右ページの PageId)。
+    pub fn split_page(&mut self, index: usize) -> Option<(PageId, PageId)> {
+        if index >= self.pages.len() || self.pages[index].is_frozen() {
+            return None;
+        }
+        let old = self.pages.remove(index);
+        let rendered = old.render();
+        let w = rendered.width();
+        if w < 2 {
+            // 分割できないので元に戻す（1px 幅）
+            self.pages.insert(index, old);
+            return None;
+        }
+        let h = rendered.height();
+        // image 0.25 の DynamicImage::crop_imm は SubImage ではなく DynamicImage を直接返す
+        let left_img = rendered.crop_imm(0, 0, w / 2, h);
+        let right_img = rendered.crop_imm(w / 2, 0, w - w / 2, h);
+        let left_id = PageId(self.next_page_id);
+        self.next_page_id += 1;
+        let right_id = PageId(self.next_page_id);
+        self.next_page_id += 1;
+        self.pages.insert(index, Page::new(left_id, left_img));
+        self.pages.insert(index + 1, Page::new(right_id, right_img));
+        // 旧ページのキャッシュは掃除する（新ページは新しい PageId なので無関係）
+        self.rendered.remove(&old.id());
+        self.thumbs.remove(&old.id());
+        Some((left_id, right_id))
+    }
+
     pub fn page(&self, id: PageId) -> Option<&Page> {
         self.pages.iter().find(|p| p.id == id)
     }
@@ -1022,5 +1057,106 @@ mod tests {
         assert_eq!(rgb.get_pixel(80, 53), &image::Rgb([10, 10, 10]));
         assert_eq!(rgb.get_pixel(0, 0), &image::Rgb([10, 10, 10]));
         assert_eq!(rgb.get_pixel(159, 106), &image::Rgb([10, 10, 10]));
+    }
+
+    /// 分割: 偶数幅のページを中央で左右に分割し、2 ページで置き換わる。
+    /// 左右の内容は元ページの対応する半分と一致する（見た目を焼き込み）。
+    #[test]
+    fn split_page_halves_even_width() {
+        let mut book = Book::new("分割テスト");
+        // 4x1: 左 2 画素を赤・右 2 画素を青にして左右の区別を付ける
+        let mut img = RgbImage::new(4, 1);
+        img.put_pixel(0, 0, Rgb([255, 0, 0]));
+        img.put_pixel(1, 0, Rgb([200, 0, 0]));
+        img.put_pixel(2, 0, Rgb([0, 0, 255]));
+        img.put_pixel(3, 0, Rgb([0, 0, 200]));
+        let id = book.add_page(DynamicImage::ImageRgb8(img));
+
+        let (left, right) = book.split_page(0).unwrap();
+        assert_eq!(book.page_count(), 2);
+        // 左 = 元の左半分（2x1: 赤系）、右 = 右半分（2x1: 青系）
+        let l = book.page(left).unwrap().render().to_rgb8();
+        let r = book.page(right).unwrap().render().to_rgb8();
+        assert_eq!((l.width(), l.height()), (2, 1));
+        assert_eq!((r.width(), r.height()), (2, 1));
+        assert_eq!(l.get_pixel(0, 0), &Rgb([255, 0, 0]));
+        assert_eq!(l.get_pixel(1, 0), &Rgb([200, 0, 0]));
+        assert_eq!(r.get_pixel(0, 0), &Rgb([0, 0, 255]));
+        assert_eq!(r.get_pixel(1, 0), &Rgb([0, 0, 200]));
+        // 元ページは無くなっていて、分割後の 2 ページの履歴は空
+        assert!(book.page(id).is_none());
+        assert_eq!(book.page(left).unwrap().history().applied().len(), 0);
+        assert_eq!(book.page(right).unwrap().history().applied().len(), 0);
+        // 途中のページを分割すると、右側のページが後ろに残り順序が保たれる
+        let a = book.add_page(page_img(2, 2, [1, 2, 3]));
+        let b = book.add_page(page_img(2, 2, [4, 5, 6]));
+        let c = book.add_page(page_img(2, 2, [7, 8, 9]));
+        let (l2, r2) = book.split_page(1).unwrap();
+        let ids: Vec<PageId> = book.pages().iter().map(|p| p.id()).collect();
+        // 分割前: [left, right, a, b, c] → index 1 (right) を分割 → [left, l2, r2, a, b, c]
+        assert_eq!(ids, vec![left, l2, r2, a, b, c]);
+        let _ = (a, b, c);
+    }
+
+    /// 分割: 奇数幅のページは左 = w/2、右 = w - w/2 で割り当てられる。
+    #[test]
+    fn split_page_odd_width_assigns_extra_to_right() {
+        let mut book = Book::new("分割テスト");
+        let id = book.add_page(page_img(5, 2, [10, 10, 10]));
+        let (left, right) = book.split_page(0).unwrap();
+        let l = book.page(left).unwrap().source();
+        let r = book.page(right).unwrap().source();
+        assert_eq!((l.width(), l.height()), (2, 2));
+        assert_eq!((r.width(), r.height()), (3, 2));
+        let _ = id;
+    }
+
+    /// 分割: 範囲外・凍結（ロック）ページ・幅 2px 未満は拒否して None。
+    #[test]
+    fn split_page_rejects_out_of_range_frozen_and_too_narrow() {
+        let mut book = Book::new("分割テスト");
+        let id = book.add_page(page_img(4, 4, [10, 10, 10]));
+        // 範囲外
+        assert!(book.split_page(1).is_none());
+        assert!(book.split_page(5).is_none());
+        // 幅 1px は分割できない
+        let narrow = book.add_page(page_img(1, 4, [10, 10, 10]));
+        assert!(book.split_page(1).is_none());
+        assert_eq!(book.page_count(), 2);
+
+        // 凍結ページは拒否（構造操作だがロックは保護する）
+        book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
+        let first_render = book.page(id).unwrap().render();
+        assert!(book.page_mut(id).unwrap().freeze_with(first_render, None));
+        assert!(book.split_page(0).is_none());
+        // 凍結ページはそのまま残る
+        assert!(book.page(id).is_some());
+        assert_eq!(book.page_count(), 2);
+        let _ = narrow;
+    }
+
+    /// 分割: 編集履歴があるページは「見た目を焼き込む」ので、履歴適用後の画像が割り当てられ、
+    /// 分割後の 2 ページの履歴は空（undo は分割後の編集だけが対象）。
+    #[test]
+    fn split_page_bakes_rendered_appearance() {
+        let mut book = Book::new("分割テスト");
+        let mut img = RgbImage::new(6, 1);
+        img.put_pixel(0, 0, Rgb([10, 0, 0]));
+        img.put_pixel(1, 0, Rgb([10, 0, 0]));
+        img.put_pixel(2, 0, Rgb([10, 0, 0]));
+        img.put_pixel(3, 0, Rgb([0, 10, 0]));
+        img.put_pixel(4, 0, Rgb([0, 10, 0]));
+        img.put_pixel(5, 0, Rgb([0, 10, 0]));
+        let id = book.add_page(DynamicImage::ImageRgb8(img));
+        // レベル補正で色を変えてから分割する
+        assert!(book.apply_op(id, EditOp::Level { black: 0, white: 128, gamma: 1.0 }));
+        let (left, right) = book.split_page(0).unwrap();
+        let l = book.page(left).unwrap().render().to_rgb8();
+        let r = book.page(right).unwrap().render().to_rgb8();
+        // レベル補正（white=128 で強めに明るく）の結果が左右に焼き込まれる
+        assert_eq!(l.get_pixel(0, 0), &Rgb([20, 0, 0]));
+        assert_eq!(r.get_pixel(0, 0), &Rgb([0, 20, 0]));
+        assert_eq!(book.page(left).unwrap().history().applied().len(), 0);
+        assert_eq!(book.page(right).unwrap().history().applied().len(), 0);
     }
 }
