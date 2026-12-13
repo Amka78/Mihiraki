@@ -622,6 +622,9 @@ struct SpreadWindow {
     /// 一括適用（トリミング等）の実行中ジョブ。ops 適用は軽量（履歴追記）なので
     /// メインスレッドでチャンク単位に適用し、実行中は画面ロック + ビジー表示を行う。
     batch: Option<BatchJob>,
+    /// 一括分割（チェックページをまとめて分割）の実行中ジョブ。構造操作なので
+    /// 既存のバッチ（ops 適用）とは別枠で、対象 index を降順にチャンク分割する。
+    split_batch: Option<SplitBatchJob>,
     /// 読み込み元ディレクトリ（書き出し先の基準）
     source_dir: Option<PathBuf>,
     /// 現在のプロジェクトファイル（.miho）。None なら未保存。
@@ -673,6 +676,23 @@ struct BatchJob {
     applied: usize,
     /// 完了時のステータスメッセージ
     done_message: String,
+}
+
+/// 一括分割の実行中ジョブ。分割は構造操作（ページ数が変わる）で EditOp に載せられないため、
+/// 既存のバッチ（ops 適用）とは別に、対象 index を降順で 1 ページずつ分割するチャンクループで
+/// 実行し、ビジー表示（全面ロック + 進捗）を出す。
+struct SplitBatchJob {
+    /// 分割予定のページ index。**降順**（後ろから分割すると、分割で増えたページが
+    /// これから分割する手前の index に影響しないため、途中で index を補正する必要がない）
+    targets: Vec<usize>,
+    /// 次に分割する targets の位置
+    next: usize,
+    /// 分割済み数（進捗表示）
+    done: usize,
+    /// 完了時のステータスメッセージ（凍結スキップ等を含む）
+    done_message: String,
+    /// 表示維持用: 開始時点のスプレッド先頭ページ（分割でページが消えた場合は従来位置へ）
+    anchor: Option<PageId>,
 }
 
 impl SpreadWindow {
@@ -772,6 +792,7 @@ impl SpreadWindow {
             export_outcome: ExportOutcome::Idle,
             freeze_state: FreezeState::Idle,
             batch: None,
+            split_batch: None,
             source_dir,
             current_project,
             open_panel: false,
@@ -1151,6 +1172,7 @@ impl SpreadWindow {
     /// 画面の操作を遮断し、ツールバーとスクリムに ⏳ ビジー表示を出す。
     fn is_processing(&self) -> bool {
         self.batch.is_some()
+            || self.split_batch.is_some()
             || self.align_detect.is_some()
             || self.warp_detect.is_some()
             || matches!(self.freeze_state, FreezeState::Running(_))
@@ -1162,6 +1184,10 @@ impl SpreadWindow {
         if let Some(job) = &self.batch {
             let total = job.ops.len();
             return Some((format!("{}を適用", job.label), job.applied, total));
+        }
+        if let Some(job) = &self.split_batch {
+            let total = job.targets.len();
+            return Some(("ページ分割".to_string(), job.done, total));
         }
         if let Some(p) = &self.align_detect {
             let p = p.lock().unwrap();
@@ -1286,11 +1312,7 @@ impl SpreadWindow {
                 cx.notify();
             }
             Tool::Split => {
-                self.status = Some(
-                    "ページ分割は一括適用の対象外です（ページをクリックで選択し「分割」ボタンで行います）"
-                        .to_string(),
-                );
-                cx.notify();
+                self.apply_split_checked(cx);
             }
             Tool::None => {
                 self.status = Some(
@@ -4218,9 +4240,39 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
 
     // ---- ページ分割（ツールバー「分割」）----
 
-    /// クリックで選択したページを中央で左右に分割する。undo 対象外（構造操作。
-    /// ページ挿入と同じ扱い）。分割後の 2 ページは「現在の見た目（履歴適用済み）」の
-    /// 半分を元画像とし、履歴は空で始まる（見た目を焼き込み）。
+    /// ページ page を中央で左右に分割し、分割によって index がずれる状態
+    /// （fit_basis / selected / checked）を修正する。分割後の 2 ページは
+    /// 「現在の見た目（履歴適用済み）」の半分を元画像とし、履歴は空で始まる
+    /// （見た目を焼き込み）。undo 対象外（構造操作。ページ挿入と同じ扱い）。
+    /// 成功で true。範囲外・凍結・幅 2px 未満は false。
+    fn split_page_remap(&mut self, page: usize) -> bool {
+        if page >= self.page_count() {
+            return false;
+        }
+        let Some((_left_id, _right_id)) = self.book.split_page(page) else {
+            return false;
+        };
+        // index がずれる状態を修正（分割位置 = page。元ページが左・右の 2 ページに置き換わる）
+        if let Some(b) = self.fit_basis
+            && b > page
+        {
+            self.fit_basis = Some(b + 1);
+        }
+        // チェック状態: 元ページのチェックを左ページへ引き継ぎ、右ページは未チェック
+        let old_checked = self.checked.get(page).copied().unwrap_or(false);
+        self.checked.remove(page.min(self.checked.len()));
+        self.checked.insert(page.min(self.checked.len()), old_checked);
+        self.checked.insert((page + 1).min(self.checked.len()), false);
+        // 選択は左ページ（元ページと同じ位置）へ
+        if let Some(s) = self.selected
+            && s > page
+        {
+            self.selected = Some(s + 1);
+        }
+        true
+    }
+
+    /// クリックで選択したページを中央で左右に分割する（1 ページ分割）。
     fn do_split(&mut self, cx: &mut Context<Self>) {
         let Some(page) = self.split_sel else {
             self.status = Some("分割するページをクリックで選択してください".to_string());
@@ -4239,28 +4291,11 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         }
         // 表示維持用: 現在スプレッドの先頭ページを PageId でアンカーする
         let anchor = self.current_slot().first().copied().and_then(|i| self.page_at(i));
-        let Some((_left_id, _right_id)) = self.book.split_page(page) else {
+        if !self.split_page_remap(page) {
             self.status = Some(format!("p.{} を分割できませんでした", page + 1));
             self.split_sel = None;
             cx.notify();
             return;
-        };
-        // index がずれる状態を修正（分割位置 = page。元ページが左・右の 2 ページに置き換わる）
-        if let Some(b) = self.fit_basis
-            && b > page
-        {
-            self.fit_basis = Some(b + 1);
-        }
-        // チェック状態: 元ページのチェックを左ページへ引き継ぎ、右ページは未チェック
-        let old_checked = self.checked.get(page).copied().unwrap_or(false);
-        self.checked.remove(page.min(self.checked.len()));
-        self.checked.insert(page.min(self.checked.len()), old_checked);
-        self.checked.insert((page + 1).min(self.checked.len()), false);
-        // 選択は左ページ（元ページと同じ位置）へ
-        if let Some(s) = self.selected
-            && s > page
-        {
-            self.selected = Some(s + 1);
         }
         // 表示を維持する（アンカーしたページを含むスロットへ再正規化）
         self.offset = anchor
@@ -4293,6 +4328,135 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             self.page_count()
         ));
         cx.notify();
+    }
+
+    /// チェック ON のページをまとめて分割する（一括適用）。分割は構造操作なので
+    /// EditOp のバッチとは別に、対象を **降順**（後ろから）で 1 ページずつ分割する
+    /// チャンクループ（`poll_split_apply`）で実行し、ビジー表示（全面ロック + 進捗）を出す。
+    /// 凍結（ロック）ページは対象外としてスキップ報告する。
+    fn apply_split_checked(&mut self, cx: &mut Context<Self>) {
+        if self.is_processing() {
+            return;
+        }
+        let mut targets = self.checked_indices();
+        if targets.is_empty() {
+            self.status = Some(
+                "チェックしたページがありません（一括分割するページをチェックしてください）"
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        // 凍結（ロック）ページを外す（one-page 分割と同じ方針: ロックは保護する）
+        let mut frozen = 0;
+        targets.retain(|&i| {
+            if i < self.page_count() && self.book.pages()[i].is_frozen() {
+                frozen += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if targets.is_empty() {
+            self.status = Some(
+                "対象ページはすべて凍結（ロック）されています（凍結を戻してから分割してください）"
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        // 後ろから分割する（分割で増えたページが、まだ分割していない手前の index を
+        // ずらさないため。降順なら各対象 index がそのまま有効）
+        targets.sort_unstable();
+        targets.reverse();
+        let anchor = self.current_slot().first().copied().and_then(|i| self.page_at(i));
+        let mut done_message = format!(
+            "チェック {} ページを左右 2 ページに分割しました（{} ページ）",
+            targets.len(),
+            self.page_count() + targets.len()
+        );
+        if frozen > 0 {
+            done_message.push_str(&format!("（凍結 {frozen} ページはロックのためスキップ）"));
+        }
+        // index を持つ一時編集状態は分割前にクリア（挿入と同じ方針）
+        self.crop = None;
+        self.crop_adjust = None;
+        self.gap_bands = None;
+        self.freehand = None;
+        self.color_polys.clear();
+        self.shadow_polys.clear();
+        self.region_sel.clear();
+        self.region_drag = None;
+        self.vertex_drag = None;
+        self.region_ctx = None;
+        self.spot_applied = None;
+        self.watermark_crops.clear();
+        self.align_ref = None;
+        self.warp_ref = None;
+        self.deskew_line = None;
+        self.split_sel = None;
+        self.split_batch = Some(SplitBatchJob {
+            targets,
+            next: 0,
+            done: 0,
+            done_message,
+            anchor,
+        });
+        cx.notify();
+        let this = cx.entity().downgrade();
+        App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
+            poll_split_apply(this, cx).await
+        })
+        .detach();
+    }
+
+    /// 一括分割を 1 チャンク進める（`poll_split_apply` から呼ばれる）。
+    /// 残りが無ければ完了処理（表示再正規化・ステータス）を行って true を返す。
+    fn split_batch_step(&mut self, cx: &mut Context<Self>) -> bool {
+        // このチャンクで分割する対象 index を先に取り出す。targets は降順なので、
+        // 分割で増えたページが手前（未分割）の index に影響しない。
+        let chunk: Vec<usize> = match self.split_batch.as_ref() {
+            Some(job) => {
+                let end = (job.next + SPLIT_CHUNK).min(job.targets.len());
+                job.targets[job.next..end].to_vec()
+            }
+            None => return true,
+        };
+        if chunk.is_empty() {
+            return true;
+        }
+        // 分割を実行する（この間に split_batch を借用しないため、先に chunk を取り出してある）
+        for page in chunk {
+            if self.split_page_remap(page) {
+                if let Some(job) = self.split_batch.as_mut() {
+                    job.done += 1;
+                }
+            }
+        }
+        // 進捗位置を進める
+        let finished = {
+            let job = self.split_batch.as_mut().unwrap();
+            job.next = (job.next + SPLIT_CHUNK).min(job.targets.len());
+            job.next >= job.targets.len()
+        };
+        if !finished {
+            cx.notify();
+            return false;
+        }
+        // 完了: 表示をアンカーで再正規化し、ステータスを確定する
+        let (anchor, done_message) = {
+            let job = self.split_batch.as_mut().unwrap();
+            (job.anchor, std::mem::take(&mut job.done_message))
+        };
+        self.split_batch = None;
+        if let Some(anchor_id) = anchor
+            && let Some(i) = self.index_of_page(anchor_id)
+        {
+            self.offset = self.slot_index_of(i);
+        }
+        self.status = Some(done_message);
+        cx.notify();
+        true
     }
 
     /// フィット縮小の基準ページを設定する（ページ一覧の右クリック コンテキストメニュー用）。
@@ -5248,6 +5412,25 @@ async fn poll_batch_apply(this: gpui::WeakEntity<SpreadWindow>, cx: &mut gpui::A
                 cx.notify();
                 true
             })
+            .unwrap_or(true);
+        if finished {
+            break;
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(40))
+            .await;
+    }
+}
+
+const SPLIT_CHUNK: usize = 2;
+
+/// 一括分割のチャンクループ。対象 index は降順（後ろから）なので、分割で増えた
+/// ページが手前の未分割 index をずらさない。各ページは `split_page_remap` で
+/// index 依存状態（fit_basis / selected / checked）も同時に正しく保たれる。
+async fn poll_split_apply(this: gpui::WeakEntity<SpreadWindow>, cx: &mut gpui::AsyncApp) {
+    loop {
+        let finished = this
+            .update(&mut *cx, |this, cx| this.split_batch_step(cx))
             .unwrap_or(true);
         if finished {
             break;
@@ -7912,7 +8095,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     div()
                         .text_xs()
                         .text_color(rgb(FG_DIM))
-                        .child("選択ページを中央から左右 2 ページに分割（undo 対象外）"),
+                        .child("選択ページを中央から左右 2 ページに分割（undo 対象外・チェック + 一括適用でまとめて分割できます）"),
                 );
         }
         Tool::Align => {
