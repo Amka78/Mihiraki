@@ -89,8 +89,6 @@ enum Tool {
     ColorMatch,
     /// 陰影除去: 基準色 + 陰影範囲（複数）内の「基準色に似て暗い」紙を明るさ復元
     ShadowRemove,
-    /// 同色領域: クリック位置と連結した同色領域をポリゴン化して範囲リストへ追加
-    RegionPick,
     /// 透かし除去: 矩形切り出し → マスク推定 → 全ページ一括でインペイント
     Watermark,
     /// 隙間処理: 見開きの谷側の帯を周囲（ページ内容側の端）の色で埋める
@@ -115,7 +113,6 @@ impl Tool {
             Tool::Resize => "リサイズ",
             Tool::ColorMatch => "地色統一",
             Tool::ShadowRemove => "陰影除去",
-            Tool::RegionPick => "同色領域",
             Tool::Watermark => "透かし",
             Tool::GapFill => "隙間",
             Tool::Insert => "挿入",
@@ -142,7 +139,6 @@ impl Tool {
             Tool::Resize => "tool-resize",
             Tool::ColorMatch => "tool-color",
             Tool::ShadowRemove => "tool-shadow",
-            Tool::RegionPick => "tool-pick",
             Tool::Watermark => "tool-watermark",
             Tool::GapFill => "tool-gap",
             Tool::Insert => "tool-insert",
@@ -393,6 +389,8 @@ enum RangeShape {
     Circle,
     /// クリックで頂点を追加し、直線で結ぶ多角形（最初の点の近くをクリック / 確定で閉じる）
     Polygon,
+    /// クリックした色と連結した同色領域を検出して範囲として追加
+    SameColor,
 }
 
 /// 地色統一の作業モード（明示的に切り替える。基点色の誤サンプルを防ぐ）
@@ -413,15 +411,6 @@ enum ShadowToolMode {
     BaseColor,
     /// ページ上で陰影範囲を指定する（複数エリアを追加できる）
     Range,
-}
-
-/// 同色領域（クリックで検出）の追加先ツール
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RegionTarget {
-    /// 地色統一の範囲リストへ追加
-    ColorMatch,
-    /// 陰影除去の範囲リストへ追加
-    ShadowRemove,
 }
 
 /// 透かし除去の作業モード
@@ -572,10 +561,8 @@ struct SpreadWindow {
     shadow_polys: Vec<ColorPoly>,
     /// 陰影除去: 補正率（0..100%）
     shadow_strength_pct: i32,
-    /// 同色領域: 色差しきい値（各チャンネル差 0..255）
+    /// 同色領域: 色差しきい値（各チャンネル差 0..255。範囲の形「同色領域」で使う）
     pick_tol: u8,
-    /// 同色領域: 検出した領域の追加先ツール
-    pick_target: RegionTarget,
     /// 領域（地色統一・陰影除去）: 選択中の領域 index（アクティブなツールの領域リスト）
     region_sel: Vec<usize>,
     /// 領域: 平行移動のドラッグ中（選択中の領域をまとめて移動）
@@ -756,7 +743,6 @@ impl SpreadWindow {
             shadow_polys: Vec::new(),
             shadow_strength_pct: SHADOW_STRENGTH_DEFAULT,
             pick_tol: PICK_TOL_DEFAULT,
-            pick_target: RegionTarget::ColorMatch,
             region_sel: Vec::new(),
             region_drag: None,
             vertex_drag: None,
@@ -1286,12 +1272,6 @@ impl SpreadWindow {
             Tool::GapFill => self.apply_gap_checked(cx),
             Tool::ColorMatch => self.apply_color_checked(cx),
             Tool::ShadowRemove => self.apply_shadow_checked(cx),
-            Tool::RegionPick => {
-                self.status = Some(
-                    "同色領域はページをクリックして範囲を追加します（一括適用の対象外です）".to_string(),
-                );
-                cx.notify();
-            }
             Tool::Watermark => self.apply_watermark(cx),
             Tool::SpotRemove => {
                 self.status = Some(
@@ -3123,15 +3103,11 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
 
     // ---- 領域（地色統一・陰影除去）の選択・移動・頂点変形・削除 ----
 
-    /// アクティブなツールの領域リスト（地色統一 / 陰影除去 / 同色領域 = 追加先）。
+    /// アクティブなツールの領域リスト（地色統一 / 陰影除去）。
     fn region_list(&self) -> Option<&Vec<ColorPoly>> {
         match self.tool {
             Tool::ColorMatch => Some(&self.color_polys),
             Tool::ShadowRemove => Some(&self.shadow_polys),
-            Tool::RegionPick => match self.pick_target {
-                RegionTarget::ColorMatch => Some(&self.color_polys),
-                RegionTarget::ShadowRemove => Some(&self.shadow_polys),
-            },
             _ => None,
         }
     }
@@ -3140,10 +3116,6 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         match self.tool {
             Tool::ColorMatch => Some(&mut self.color_polys),
             Tool::ShadowRemove => Some(&mut self.shadow_polys),
-            Tool::RegionPick => match self.pick_target {
-                RegionTarget::ColorMatch => Some(&mut self.color_polys),
-                RegionTarget::ShadowRemove => Some(&mut self.shadow_polys),
-            },
             _ => None,
         }
     }
@@ -3261,8 +3233,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         cx.notify();
     }
 
-    /// 同色領域: クリック位置と連結した同色領域（色差しきい値以内・8 近傍）を検出し、
-    /// 追加先ツール（地色統一 / 陰影除去）の範囲リストへ追加する。検出は表示中の
+    /// 範囲の形「同色領域」: クリック位置と連結した同色領域（色差しきい値以内・8 近傍）を
+    /// 検出し、現在のツール（地色統一 / 陰影除去）の範囲リストへ追加する。検出は表示中の
     /// レンダリング結果（履歴適用済み）に対して行う。
     fn pick_same_color(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let Some((index, x, y)) = self.point_to_image(pos, window) else {
@@ -3280,17 +3252,18 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         };
-        let target_label = match self.pick_target {
-            RegionTarget::ColorMatch => "地色統一",
-            RegionTarget::ShadowRemove => "陰影除去",
+        // 現在のツールがそのまま追加先になる（同色領域は範囲の形として統合された）
+        let target_label = match self.tool {
+            Tool::ShadowRemove => "陰影除去",
+            _ => "地色統一",
         };
         let verts = poly.len();
         let polys = vec![(index, poly)];
-        match self.pick_target {
-            RegionTarget::ColorMatch => self.add_color_poly(polys, &format!("同色領域 {} 頂点", verts)),
-            RegionTarget::ShadowRemove => {
+        match self.tool {
+            Tool::ShadowRemove => {
                 self.add_shadow_poly(polys, &format!("同色領域 {} 頂点", verts))
             }
+            _ => self.add_color_poly(polys, &format!("同色領域 {} 頂点", verts)),
         }
         self.status = Some(format!(
             "同色領域（{} 頂点）を「{}」の範囲へ追加しました（色差 {}）",
@@ -3313,7 +3286,6 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let in_range = match self.tool {
             Tool::ColorMatch => self.color_mode == ColorToolMode::Range,
             Tool::ShadowRemove => self.shadow_mode == ShadowToolMode::Range,
-            Tool::RegionPick => true,
             _ => false,
         };
         if in_range
@@ -3340,7 +3312,6 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let in_range = match self.tool {
             Tool::ColorMatch => self.color_mode == ColorToolMode::Range,
             Tool::ShadowRemove => self.shadow_mode == ShadowToolMode::Range,
-            Tool::RegionPick => true,
             _ => false,
         };
         if in_range {
@@ -3518,6 +3489,10 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     RangeShape::Polygon => {
                         self.polygon_click(ev.position, window, cx);
                     }
+                    // 同色領域: クリック位置と連結した同色領域を検出して範囲リストへ追加する
+                    RangeShape::SameColor => {
+                        self.pick_same_color(ev.position, window, cx);
+                    }
                 },
             },
             // 陰影除去: 基準色モードはクリックで色を選択、範囲モードは形状に従って範囲を指定する
@@ -3559,12 +3534,12 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     RangeShape::Polygon => {
                         self.shadow_polygon_click(ev.position, window, cx);
                     }
+                    // 同色領域: クリック位置と連結した同色領域を検出して範囲リストへ追加する
+                    RangeShape::SameColor => {
+                        self.pick_same_color(ev.position, window, cx);
+                    }
                 },
             },
-            // 同色領域: クリック位置と連結した同色領域を検出して範囲リストへ追加する
-            Tool::RegionPick => {
-                self.pick_same_color(ev.position, window, cx);
-            }
             // 透かし除去: 切り出しモードは矩形ドラッグ、サンプルモードはクリックで追加
             Tool::Watermark => match self.watermark_mode {
                 WatermarkToolMode::Cutout => {
@@ -3873,6 +3848,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                             self.finalize_box_shape(drag, window);
                         }
                     }
+                    // 同色領域はクリックで即時検出する（ドラッグ確定なし）
+                    RangeShape::SameColor => {}
                 }
             }
             cx.notify();
@@ -3902,6 +3879,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                             self.finalize_shadow_box(drag, window);
                         }
                     }
+                    // 同色領域はクリックで即時検出する（ドラッグ確定なし）
+                    RangeShape::SameColor => {}
                 }
             }
             cx.notify();
@@ -4601,7 +4580,6 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.shadow_polys.clear();
         self.shadow_strength_pct = SHADOW_STRENGTH_DEFAULT;
         self.pick_tol = PICK_TOL_DEFAULT;
-        self.pick_target = RegionTarget::ColorMatch;
         self.region_sel.clear();
         self.region_drag = None;
         self.vertex_drag = None;
@@ -5813,7 +5791,6 @@ fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
 fn region_menu_panel(this: &SpreadWindow, region: usize, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     let region_label = match this.tool {
         Tool::ShadowRemove => "陰影範囲",
-        Tool::RegionPick if this.pick_target == RegionTarget::ShadowRemove => "陰影範囲",
         _ => "地色範囲",
     };
     let mut items: Vec<AnyElement> = Vec::new();
@@ -6112,6 +6089,8 @@ fn canvas(
                     }
                 }
             }
+            // 同色領域はクリックで即時検出する（ドラッグ中の描画なし）
+            RangeShape::SameColor => {}
         }
     }
     // 確定済みの領域（地色統一・陰影除去・同色領域）。全形状共通の正規化多角形で、
@@ -7145,7 +7124,6 @@ fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         Tool::Resize,
         Tool::ColorMatch,
         Tool::ShadowRemove,
-        Tool::RegionPick,
         Tool::Watermark,
         Tool::GapFill,
         Tool::Insert,
@@ -7205,7 +7183,27 @@ fn color_shape_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> i
             this.freehand = None;
             this.drag = None;
             cx.notify();
+        }))
+        .child(tool_button("shape-samecolor", "同色領域", shape == RangeShape::SameColor, cx, |this, _ev, _w, cx| {
+            this.range_shape = RangeShape::SameColor;
+            this.freehand = None;
+            this.drag = None;
+            this.status = Some(
+                "同色領域: ページをクリックすると、クリック位置の色と連結した同色領域を検出して範囲へ追加します"
+                    .to_string(),
+            );
+            cx.notify();
         }));
+
+    // 同色領域: 色差しきい値（クリック位置の色と各チャンネル差 tol 以内を同色とみなす）
+    if shape == RangeShape::SameColor {
+        row = row
+            .child(div().w(px(10.0)))
+            .child(div().text_xs().text_color(rgb(FG_DIM)).child("色差しきい値"))
+            .child(stepper("pk-tol-m", "−8", ParamNudge::PickTol(-1), cx))
+            .child(param_value(format!("{}", this.pick_tol)))
+            .child(stepper("pk-tol-p", "+8", ParamNudge::PickTol(1), cx));
+    }
 
     // 多点の作図状況（頂点数 + 確定ボタン）
     if shape == RangeShape::Polygon {
@@ -7765,66 +7763,6 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                             ShadowToolMode::BaseColor => "影の無い紙の色をクリックで選択".to_string(),
                             ShadowToolMode::Range => "影の範囲をドラッグ指定（複数追加可）→ 補正率を設定して「適用」".to_string(),
                         }),
-                );
-        }
-        Tool::RegionPick => {
-            let target_count = match this.pick_target {
-                RegionTarget::ColorMatch => this.color_polys.len(),
-                RegionTarget::ShadowRemove => this.shadow_polys.len(),
-            };
-            let target_label = match this.pick_target {
-                RegionTarget::ColorMatch => "地色統一",
-                RegionTarget::ShadowRemove => "陰影除去",
-            };
-            row = row
-                .child(div().text_xs().text_color(rgb(FG_DIM)).child("追加先"))
-                .child(tool_button("pk-target-color", "地色統一", this.pick_target == RegionTarget::ColorMatch, cx, |this, _ev, _w, cx| {
-                    this.pick_target = RegionTarget::ColorMatch;
-                    this.region_sel.clear();
-                    cx.notify();
-                }))
-                .child(tool_button("pk-target-shadow", "陰影除去", this.pick_target == RegionTarget::ShadowRemove, cx, |this, _ev, _w, cx| {
-                    this.pick_target = RegionTarget::ShadowRemove;
-                    this.region_sel.clear();
-                    cx.notify();
-                }))
-                .child(div().w(px(12.0)))
-                .child(div().text_xs().text_color(rgb(FG_DIM)).child("色差しきい値"))
-                .child(stepper("pk-tol-m", "−8", ParamNudge::PickTol(-1), cx))
-                .child(param_value(format!("{}", this.pick_tol)))
-                .child(stepper("pk-tol-p", "+8", ParamNudge::PickTol(1), cx))
-                .child(div().w(px(12.0)))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(if target_count > 0 { 0x3fb950 } else { FG_DIM }))
-                        .child(if target_count == 0 {
-                            "範囲未指定".to_string()
-                        } else {
-                            let sel = this.region_sel.len();
-                            if sel > 0 {
-                                format!("{} エリア（{} 選択中）", target_count, sel)
-                            } else {
-                                format!("{} エリア", target_count)
-                            }
-                        }),
-                )
-                .child(tool_button("pk-clear", "クリア", false, cx, |this, _ev, _w, cx| {
-                    match this.pick_target {
-                        RegionTarget::ColorMatch => this.color_polys.clear(),
-                        RegionTarget::ShadowRemove => this.shadow_polys.clear(),
-                    }
-                    this.region_sel.clear();
-                    cx.notify();
-                }))
-                .child(div().w(px(12.0)))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(FG_DIM))
-                        .child(format!(
-                            "ページをクリック → 同色の連結領域を「{target_label}」の範囲として追加"
-                        )),
                 );
         }
         Tool::Watermark => {
