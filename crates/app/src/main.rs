@@ -87,6 +87,8 @@ enum Tool {
     Resize,
     /// 地色統一: 基点色 + フリーハンド範囲内の色を基点色へ引き寄せる
     ColorMatch,
+    /// 陰影除去: 基準色 + 陰影範囲（複数）内の「基準色に似て暗い」紙を明るさ復元
+    ShadowRemove,
     /// 透かし除去: 矩形切り出し → マスク推定 → 全ページ一括でインペイント
     Watermark,
     /// 隙間処理: 見開きの谷側の帯を周囲（ページ内容側の端）の色で埋める
@@ -108,6 +110,7 @@ impl Tool {
             Tool::SpotRemove => "スポット",
             Tool::Resize => "リサイズ",
             Tool::ColorMatch => "地色統一",
+            Tool::ShadowRemove => "陰影除去",
             Tool::Watermark => "透かし",
             Tool::GapFill => "隙間",
             Tool::Insert => "挿入",
@@ -132,6 +135,7 @@ impl Tool {
             Tool::SpotRemove => "tool-spot",
             Tool::Resize => "tool-resize",
             Tool::ColorMatch => "tool-color",
+            Tool::ShadowRemove => "tool-shadow",
             Tool::Watermark => "tool-watermark",
             Tool::GapFill => "tool-gap",
             Tool::Insert => "tool-insert",
@@ -367,6 +371,15 @@ enum ColorToolMode {
     Range,
 }
 
+/// 陰影除去の作業モード
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShadowToolMode {
+    /// ページをクリックすると基準色（影の無い紙の色）をサンプルする
+    BaseColor,
+    /// ページ上で陰影範囲を指定する（複数エリアを追加できる）
+    Range,
+}
+
 /// 透かし除去の作業モード
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WatermarkToolMode {
@@ -392,6 +405,8 @@ enum ParamNudge {
     WatermarkStrength(i8),
     /// 地色統一: 適用率の増減（%）
     PullStrength(i32),
+    /// 陰影除去: 補正率の増減（%）
+    ShadowStrength(i32),
 }
 
 // レイアウト定数。キャンバスのマウス座標計算と要素の高さで共用する。
@@ -417,6 +432,8 @@ const THUMB_BOX_W: f32 = 44.0;
 const THUMB_BOX_H: f32 = 60.0;
 /// 地色統一: 適用率の既定値（%）
 const PULL_STRENGTH_DEFAULT: i32 = 25;
+/// 陰影除去: 補正率の既定値（%）
+const SHADOW_STRENGTH_DEFAULT: i32 = 100;
 /// 地色統一: 適用率のステッパー刻み（%）
 const PULL_STRENGTH_STEP: i32 = 10;
 /// 地色統一: フリーハンド描画中に頂点を追加する間隔（px）
@@ -491,6 +508,14 @@ struct SpreadWindow {
     exclude_colors: Vec<[u8; 3]>,
     /// 地色統一: 事前設定する適用率（0..100%。「適用」でこの率を 1 回適用する）
     pull_strength_pct: i32,
+    /// 陰影除去: 作業モード（基準色サンプル / 範囲指定）
+    shadow_mode: ShadowToolMode,
+    /// 陰影除去: 基準色（影の無い紙の色。ページをクリックしてサンプル）
+    shadow_base: Option<[u8; 3]>,
+    /// 陰影除去: 確定済みの陰影範囲（複数の囲い。適用時に全範囲へ補正される）
+    shadow_polys: Vec<ColorPoly>,
+    /// 陰影除去: 補正率（0..100%）
+    shadow_strength_pct: i32,
     /// 透かし除去: 作業モード（切り出し / サンプル追加）
     watermark_mode: WatermarkToolMode,
     /// 透かし除去: 切り出した範囲（正規化 x, y, w, h）
@@ -657,6 +682,10 @@ impl SpreadWindow {
             range_shape: RangeShape::Freehand,
             exclude_colors: Vec::new(),
             pull_strength_pct: PULL_STRENGTH_DEFAULT,
+            shadow_mode: ShadowToolMode::BaseColor,
+            shadow_base: None,
+            shadow_polys: Vec::new(),
+            shadow_strength_pct: SHADOW_STRENGTH_DEFAULT,
             watermark_mode: WatermarkToolMode::Cutout,
             watermark_rect: None,
             watermark_crops: Vec::new(),
@@ -1181,6 +1210,7 @@ impl SpreadWindow {
             Tool::Crop => self.apply_crop_checked(cx),
             Tool::GapFill => self.apply_gap_checked(cx),
             Tool::ColorMatch => self.apply_color_checked(cx),
+            Tool::ShadowRemove => self.apply_shadow_checked(cx),
             Tool::Watermark => self.apply_watermark(cx),
             Tool::SpotRemove => {
                 self.status = Some(
@@ -1287,6 +1317,9 @@ impl SpreadWindow {
             }
             ParamNudge::PullStrength(d) => {
                 self.pull_strength_pct = (self.pull_strength_pct + d).clamp(0, 100);
+            }
+            ParamNudge::ShadowStrength(d) => {
+                self.shadow_strength_pct = (self.shadow_strength_pct + d).clamp(0, 100);
             }
         }
     }
@@ -2025,11 +2058,13 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.status = Some(message.into());
     }
 
-    /// フリーハンド描画をページごとの正規化多角形へ確定する。
-    /// 各頂点をその頂点が載っているページへ振り分け、3 頂点以上のページを採用する
-    /// （見開きをまたいだ囲いはページごとに分割される）。
-    /// 有効なページが 1 つも無ければ範囲をクリアし、無効だったことをステータスで知らせる。
-    fn finalize_color_poly(&mut self, fh: &FreehandState, window: &mut Window) {
+    /// フリーハンド描画をページごとの正規化多角形へ分割する（3 頂点以上のページのみ採用）。
+    /// 各頂点をその頂点が載っているページへ振り分ける（見開きをまたいだ囲いはページごとに分割）。
+    fn split_freehand_by_page(
+        &mut self,
+        fh: &FreehandState,
+        window: &mut Window,
+    ) -> Vec<(usize, Vec<(f32, f32)>)> {
         // ページ → 頂点リスト（ウィンドウ座標を正規化して蓄積）
         let mut by_page: Vec<(usize, Vec<(f32, f32)>)> = Vec::new();
         for &p in &fh.points {
@@ -2048,11 +2083,16 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 _ => {}
             }
         }
-        // 3 頂点以上あるページだけを採用（頂点数が足りないページは囲いとして無効）
-        let polys: Vec<(usize, Vec<(f32, f32)>)> = by_page
+        by_page
             .into_iter()
             .filter(|(_, pts)| pts.len() >= 3)
-            .collect();
+            .collect()
+    }
+
+    /// フリーハンド描画をページごとの正規化多角形へ確定する。
+    /// 有効なページが 1 つも無ければ範囲をクリアし、無効だったことをステータスで知らせる。
+    fn finalize_color_poly(&mut self, fh: &FreehandState, window: &mut Window) {
+        let polys = self.split_freehand_by_page(fh, window);
         if polys.is_empty() {
             self.invalid_color_poly(format!(
                 "範囲が小さすぎるかページの外で、囲いとして無効です。もう一度ドラッグしてください"
@@ -2072,11 +2112,15 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         );
     }
 
-    /// 矩形 / 円のドラッグをページごとの正規化多角形へ確定する。
+    /// 矩形 / 円のドラッグをページごとの正規化多角形へ変換する。
     /// 矩形はドラッグ矩形と各ページのタイル矩形の交差で分割（見開きをまたげる）。
     /// 円は中心があるページ（ドラッグ開始ページ）にのみ適用する。
-    /// 有効なページが 1 つも無ければ範囲をクリアし、無効だったことをステータスで知らせる。
-    fn finalize_box_shape(&mut self, drag: DragState, window: &mut Window) {
+    /// 有効な多角形が 1 つも無ければ Err(無効理由) を返す。
+    fn box_shape_polys(
+        &mut self,
+        drag: &DragState,
+        window: &mut Window,
+    ) -> Result<Vec<(usize, Vec<(f32, f32)>)>, String> {
         // ドラッグ矩形をキャンバス座標系（ヘッダー除き）にしてから、各ページのタイルと交差させる
         let dx0 = f32::from(drag.start.x).min(f32::from(drag.current.x));
         let dx1 = f32::from(drag.start.x).max(f32::from(drag.current.x));
@@ -2086,17 +2130,14 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         if self.range_shape == RangeShape::Circle {
             // 円: 中心（開始点）のページのみに適用する（ページまたぎは円の分割にならないため）。
             let Some((idx0, x0, y0)) = self.point_to_image(drag.start, window) else {
-                self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
-                return;
+                return Err("範囲が確定できませんでした（ページ上で指定してください）".to_string());
             };
             let Some(id) = self.page_at(idx0) else {
-                self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
-                return;
+                return Err("範囲が確定できませんでした（ページ上で指定してください）".to_string());
             };
             let (w, h) = self.page_render_dims(id);
             if w == 0 || h == 0 {
-                self.invalid_color_poly("範囲が確定できませんでした（ページ上で指定してください）");
-                return;
+                return Err("範囲が確定できませんでした（ページ上で指定してください）".to_string());
             }
             // 描画中の円と同じくウィンドウ座標で半径を取り、表示スケールで画像 px に直して正規化する
             let r_window = ((f32::from(drag.current.x) - f32::from(drag.start.x)).powi(2)
@@ -2104,8 +2145,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             .sqrt();
             let r_img = r_window / self.display_scale(window).max(0.01);
             if r_img < PULL_MIN_DRAG {
-                self.invalid_color_poly("円が小さすぎます。中心から外へドラッグしてください");
-                return;
+                return Err("円が小さすぎます。中心から外へドラッグしてください".to_string());
             }
             let cx = x0 as f32;
             let cy = y0 as f32;
@@ -2115,11 +2155,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     ((cx + r_img * a.cos()) / w as f32, (cy + r_img * a.sin()) / h as f32)
                 })
                 .collect();
-            self.set_color_poly(
-                vec![(idx0, poly)],
-                "円を指定（緑の囲い）。適用率を設定して「適用」で基点色へ近づけます".to_string(),
-            );
-            return;
+            return Ok(vec![(idx0, poly)]);
         }
 
         // 矩形: 各ページのタイルと交差させる（交差が一定サイズ以上のページへ分割）
@@ -2157,19 +2193,84 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             ));
         }
         if polys.is_empty() {
-            self.invalid_color_poly("矩形が小さすぎるかページの外で、囲いとして無効です。もう一度ドラッグしてください");
+            return Err("矩形が小さすぎるかページの外で、囲いとして無効です。もう一度ドラッグしてください".to_string());
+        }
+        Ok(polys)
+    }
+
+    /// 矩形 / 円のドラッグを地色統一の範囲として確定する。
+    /// 有効なページが 1 つも無ければ範囲をクリアし、無効だったことをステータスで知らせる。
+    fn finalize_box_shape(&mut self, drag: DragState, window: &mut Window) {
+        let is_circle = self.range_shape == RangeShape::Circle;
+        match self.box_shape_polys(&drag, window) {
+            Ok(polys) => {
+                let pages = polys.len();
+                let label = if is_circle {
+                    "円".to_string()
+                } else if pages >= 2 {
+                    format!("{} ページにまたがる矩形", pages)
+                } else {
+                    "矩形".to_string()
+                };
+                self.set_color_poly(
+                    polys,
+                    format!("{label}を指定（緑の囲い）。適用率を設定して「適用」で基点色へ近づけます"),
+                );
+            }
+            Err(message) => self.invalid_color_poly(message),
+        }
+    }
+
+    /// 陰影除去: 確定した囲い（ページ分割済み）を陰影範囲リストへ追加する。
+    fn add_shadow_poly(&mut self, polys: Vec<(usize, Vec<(f32, f32)>)>, done_label: &str) {
+        let regions = self.shadow_polys.len() + 1;
+        self.shadow_polys.push(ColorPoly { polys });
+        self.status = Some(format!(
+            "陰影範囲 {regions} エリア目を追加（{done_label}）。「適用」で補正します"
+        ));
+    }
+
+    /// 陰影除去: 範囲指定が無効だったことを知らせる（確認済みの範囲は保持する）。
+    fn invalid_shadow_poly(&mut self, message: impl Into<String>) {
+        self.status = Some(message.into());
+    }
+
+    /// 陰影除去: フリーハンド描画の確定（陰影範囲リストへ追加する）。
+    fn finalize_shadow_poly(&mut self, fh: &FreehandState, window: &mut Window) {
+        let polys = self.split_freehand_by_page(fh, window);
+        if polys.is_empty() {
+            self.invalid_shadow_poly(
+                "範囲が小さすぎるかページの外で、囲いとして無効です。もう一度ドラッグしてください",
+            );
             return;
         }
+        let total: usize = polys.iter().map(|(_, pts)| pts.len()).sum();
         let pages = polys.len();
         let label = if pages >= 2 {
-            format!("{} ページにまたがる矩形", pages)
+            format!("{} ページにまたがる範囲（合計 {} 頂点）", pages, total)
         } else {
-            "矩形".to_string()
+            format!("{} 頂点", total)
         };
-        self.set_color_poly(
-            polys,
-            format!("{label}を指定（緑の囲い）。適用率を設定して「適用」で基点色へ近づけます"),
-        );
+        self.add_shadow_poly(polys, &label);
+    }
+
+    /// 陰影除去: 矩形 / 円ドラッグの確定（陰影範囲リストへ追加する）。
+    fn finalize_shadow_box(&mut self, drag: DragState, window: &mut Window) {
+        let is_circle = self.range_shape == RangeShape::Circle;
+        match self.box_shape_polys(&drag, window) {
+            Ok(polys) => {
+                let pages = polys.len();
+                let label = if is_circle {
+                    "円".to_string()
+                } else if pages >= 2 {
+                    format!("{} ページにまたがる矩形", pages)
+                } else {
+                    "矩形".to_string()
+                };
+                self.add_shadow_poly(polys, &label);
+            }
+            Err(message) => self.invalid_shadow_poly(message),
+        }
     }
 
     /// 多点指定: クリックで頂点を追加する。最初の点の近くをクリックすると確定する。
@@ -2208,6 +2309,53 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         if closes {
             if let Some(fh) = self.freehand.take() {
                 self.finalize_color_poly(&fh, window);
+            }
+        } else if let Some(fh) = &mut self.freehand {
+            fh.points.push(pos);
+            fh.current = pos;
+            cx.notify();
+        }
+    }
+
+    /// 陰影除去: 多点指定のクリック処理。最初の点の近くをクリックすると確定して
+    /// 陰影範囲リストへ追加する（polygon_click と同じ操作感）。
+    fn shadow_polygon_click(
+        &mut self,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((index, _, _)) = self.point_to_image(pos, window) else { return };
+        let continuing = matches!(&self.freehand, Some(fh) if {
+            fh.page_index == index
+                || (self.current_slot().contains(&fh.page_index) && self.current_slot().contains(&index))
+        });
+        if !continuing {
+            // 新しい多角形を始める（確認済みの陰影範囲は保持する）
+            self.freehand = Some(FreehandState {
+                page_index: index,
+                points: vec![pos],
+                current: pos,
+            });
+            self.drag = None;
+            self.status = Some(format!(
+                "多角形の始点（p.{}）。クリックで頂点を追加し、最初の点の近くをクリック（または「確定」）で閉じて陰影範囲へ追加",
+                index + 1
+            ));
+            cx.notify();
+            return;
+        }
+        // 最初の点に近ければ確定、そうでなければ頂点を追加
+        let closes = self.freehand.as_ref().is_some_and(|fh| {
+            fh.points.first().is_some_and(|&first| {
+                let dx = f32::from(pos.x) - f32::from(first.x);
+                let dy = f32::from(pos.y) - f32::from(first.y);
+                (dx * dx + dy * dy).sqrt() <= PULL_CLOSE_DIST
+            })
+        });
+        if closes {
+            if let Some(fh) = self.freehand.take() {
+                self.finalize_shadow_poly(&fh, window);
             }
         } else if let Some(fh) = &mut self.freehand {
             fh.points.push(pos);
@@ -2327,6 +2475,132 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             self.pull_strength_pct
         );
         self.start_batch(cx, "地色統一", ops, done_message);
+    }
+
+    /// 陰影除去: 確定済みの全範囲（複数エリア × ページ分割、正規化座標）を、
+    /// 表示中/左/右の各ページへ 1 操作として適用する（各ページの全エリアをまとめて 1 回の undo）。
+    /// 押すたびに同じ補正率で復元が進む。
+    fn apply_shadow_match(&mut self, cx: &mut Context<Self>) {
+        let Some(base) = self.shadow_base else {
+            self.status = Some("「基準色を設定」で基準色を選択してください".to_string());
+            cx.notify();
+            return;
+        };
+        if self.shadow_polys.is_empty() {
+            self.status = Some("「陰影範囲を指定」で陰影の範囲を指定してください".to_string());
+            cx.notify();
+            return;
+        }
+        if self.shadow_strength_pct <= 0 {
+            self.status = Some("補正率が 0% です。「補正率」の + で上げてください".to_string());
+            cx.notify();
+            return;
+        }
+        // ページごとに、そのページへ載っている全エリアのポリゴンをまとめて適用する
+        let mut by_page: Vec<(usize, Vec<Vec<(f32, f32)>>)> = Vec::new();
+        for poly in &self.shadow_polys {
+            for (page_index, pts) in &poly.polys {
+                match by_page.iter_mut().find(|(i, _)| i == page_index) {
+                    Some((_, list)) => list.push(pts.clone()),
+                    None => by_page.push((*page_index, vec![pts.clone()])),
+                }
+            }
+        }
+        let strength = self.shadow_strength_pct as f32 / 100.0;
+        let mut applied = 0;
+        let mut applied_pages = Vec::new();
+        for (page_index, list) in by_page {
+            let Some(id) = self.page_at(page_index) else { continue };
+            if self.book.apply_op(
+                id,
+                EditOp::ShadowRemove {
+                    base,
+                    polys: list,
+                    strength,
+                },
+            ) {
+                applied += 1;
+                applied_pages.push(page_index);
+            }
+        }
+        if applied > 0 {
+            let pages_label = if applied_pages.len() >= 2 {
+                format!(
+                    "p.{}",
+                    applied_pages
+                        .iter()
+                        .map(|i| (i + 1).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", p.")
+                )
+            } else {
+                format!("p.{}", applied_pages[0] + 1)
+            };
+            self.status = Some(format!(
+                "{pages_label}・陰影除去を適用（補正率 {}%）",
+                self.shadow_strength_pct
+            ));
+        } else {
+            self.status = Some("陰影除去を適用できるページがありません".to_string());
+        }
+        self.render_dims.clear();
+        cx.notify();
+    }
+
+    /// 一括適用: 陰影除去の現在の基準色 + 全範囲を、チェック ON ページの各ページへ適用する。
+    /// 範囲は正規化多角形なので、寸法の異なるチェックページにもそのまま効く。
+    fn apply_shadow_checked(&mut self, cx: &mut Context<Self>) {
+        let indices = self.checked_indices();
+        if indices.is_empty() {
+            self.status = Some("チェックしたページがありません（右のページ一覧でチェックしてください）".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(base) = self.shadow_base else {
+            self.status = Some("「基準色を設定」で基準色を選択してください".to_string());
+            cx.notify();
+            return;
+        };
+        if self.shadow_polys.is_empty() {
+            self.status = Some("「陰影範囲を指定」で陰影の範囲を指定してください".to_string());
+            cx.notify();
+            return;
+        }
+        if self.shadow_strength_pct <= 0 {
+            self.status = Some("補正率が 0% です。「補正率」の + で上げてください".to_string());
+            cx.notify();
+            return;
+        }
+        // 全エリアのポリゴンを各チェックページへまとめて適用する（1 ページ 1 操作）
+        let all_polys: Vec<Vec<(f32, f32)>> = self
+            .shadow_polys
+            .iter()
+            .flat_map(|p| p.polys.iter().map(|(_, pts)| pts.clone()))
+            .collect();
+        let strength = self.shadow_strength_pct as f32 / 100.0;
+        let mut ops = Vec::new();
+        for &pageno in &indices {
+            let Some(id) = self.page_at(pageno) else { continue };
+            ops.push((
+                id,
+                EditOp::ShadowRemove {
+                    base,
+                    polys: all_polys.clone(),
+                    strength,
+                },
+            ));
+        }
+        if ops.is_empty() {
+            self.status = Some("陰影除去を適用できませんでした".to_string());
+            cx.notify();
+            return;
+        }
+        let done_message = format!(
+            "チェック {} ページ・陰影除去を適用（補正率 {}%）",
+            indices.len(),
+            self.shadow_strength_pct
+        );
+        self.start_batch(cx, "陰影除去", ops, done_message);
     }
 
     // ---- 透かし除去 ----
@@ -2524,8 +2798,11 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     fn toolbar_height(&self) -> f32 {
         TOOLBAR_R1_H
             + TOOLBAR_EDIT_H
-            // 地色統一と透かし除去とページ挿入は 2 行構成（モード行 + 状態行）、他は 1 行
-            + if matches!(self.tool, Tool::ColorMatch | Tool::Watermark | Tool::Insert) {
+            // 地色統一・陰影除去と透かし除去とページ挿入は 2 行構成（モード行 + 状態行）、他は 1 行
+            + if matches!(
+                self.tool,
+                Tool::ColorMatch | Tool::ShadowRemove | Tool::Watermark | Tool::Insert
+            ) {
                 TOOLBAR_PARAM_H * 2.0
             } else if self.tool.has_params() {
                 TOOLBAR_PARAM_H
@@ -2887,6 +3164,47 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     }
                 },
             },
+            // 陰影除去: 基準色モードはクリックで色を選択、範囲モードは形状に従って範囲を指定する
+            Tool::ShadowRemove => match self.shadow_mode {
+                ShadowToolMode::BaseColor => {
+                    if let Some(color) = self.sample_color_at(ev.position, window) {
+                        self.shadow_base = Some(color);
+                        self.status = Some(format!(
+                            "基準色を選択: #{:02X}{:02X}{:02X}（影の無い紙の色）。次に「陰影範囲を指定」で影の範囲を囲みます",
+                            color[0], color[1], color[2]
+                        ));
+                    }
+                    cx.notify();
+                }
+                ShadowToolMode::Range => match self.range_shape {
+                    RangeShape::Freehand => {
+                        if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                            // 新しい囲いを描き始める（確定済みの陰影範囲は保持する）
+                            self.freehand = Some(FreehandState {
+                                page_index: index,
+                                points: vec![ev.position],
+                                current: ev.position,
+                            });
+                            self.drag = None;
+                            cx.notify();
+                        }
+                    }
+                    RangeShape::Rect | RangeShape::Circle => {
+                        if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                            self.drag = Some(DragState {
+                                page_index: index,
+                                start: ev.position,
+                                current: ev.position,
+                            });
+                            self.freehand = None;
+                            cx.notify();
+                        }
+                    }
+                    RangeShape::Polygon => {
+                        self.shadow_polygon_click(ev.position, window, cx);
+                    }
+                },
+            },
             // 透かし除去: 切り出しモードは矩形ドラッグ、サンプルモードはクリックで追加
             Tool::Watermark => match self.watermark_mode {
                 WatermarkToolMode::Cutout => {
@@ -2956,10 +3274,13 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         }
-        // 地色統一: フリーハンド形状のときだけ一定間隔で頂点を蓄積する（多点はクリックのみ）
-        let freehand_active = self.tool == Tool::ColorMatch
+        // 地色統一・陰影除去: フリーハンド形状のときだけ一定間隔で頂点を蓄積する（多点はクリックのみ）
+        let freehand_active = (self.tool == Tool::ColorMatch
             && self.color_mode == ColorToolMode::Range
-            && self.range_shape == RangeShape::Freehand;
+            && self.range_shape == RangeShape::Freehand)
+            || (self.tool == Tool::ShadowRemove
+                && self.shadow_mode == ShadowToolMode::Range
+                && self.range_shape == RangeShape::Freehand);
         if freehand_active {
             if let Some(fh) = &mut self.freehand {
                 let last = fh.points.last().copied().unwrap_or(fh.current);
@@ -3125,6 +3446,35 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     RangeShape::Rect | RangeShape::Circle => {
                         if let Some(drag) = self.drag.take() {
                             self.finalize_box_shape(drag, window);
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
+        // 陰影除去（範囲モード）: 形状に応じて範囲を確定し、陰影範囲リストへ追加する
+        if self.tool == Tool::ShadowRemove {
+            if self.shadow_mode == ShadowToolMode::Range {
+                match self.range_shape {
+                    RangeShape::Freehand => {
+                        if let Some(fh) = self.freehand.take() {
+                            let first = fh.points.first().copied().unwrap_or(fh.current);
+                            let dx = (f32::from(fh.current.x) - f32::from(first.x)).abs();
+                            let dy = (f32::from(fh.current.y) - f32::from(first.y)).abs();
+                            if dx >= PULL_MIN_DRAG || dy >= PULL_MIN_DRAG {
+                                self.finalize_shadow_poly(&fh, window);
+                            } else {
+                                self.invalid_shadow_poly(
+                                    "ドラッグが小さすぎて範囲になりません。もう一度ドラッグしてください",
+                                );
+                            }
+                        }
+                    }
+                    RangeShape::Polygon => { /* 確定は最初の点の近くクリックまたは「確定」ボタンで行う */ }
+                    RangeShape::Rect | RangeShape::Circle => {
+                        if let Some(drag) = self.drag.take() {
+                            self.finalize_shadow_box(drag, window);
                         }
                     }
                 }
@@ -3717,6 +4067,10 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.range_shape = RangeShape::Freehand;
         self.exclude_colors.clear();
         self.pull_strength_pct = PULL_STRENGTH_DEFAULT;
+        self.shadow_mode = ShadowToolMode::BaseColor;
+        self.shadow_base = None;
+        self.shadow_polys.clear();
+        self.shadow_strength_pct = SHADOW_STRENGTH_DEFAULT;
         self.insert_before = true;
         self.insert_color = None;
         self.insert_w = 1000;
@@ -5108,9 +5462,11 @@ fn canvas(
         }
     }
 
-    // 地色統一: 描画中はアクセント色（青）、確定後は緑の閉じた輪郭で区別する。
+    // 地色統一・陰影除去: 描画中はアクセント色（青）、確定後は緑の閉じた輪郭で区別する。
     const COLOR_OK: u32 = 0x3fb950;
-    if this.tool == Tool::ColorMatch && this.color_mode == ColorToolMode::Range {
+    if (this.tool == Tool::ColorMatch && this.color_mode == ColorToolMode::Range)
+        || (this.tool == Tool::ShadowRemove && this.shadow_mode == ShadowToolMode::Range)
+    {
         match this.range_shape {
             RangeShape::Freehand => {
                 if let Some(fh) = &this.freehand {
@@ -5174,6 +5530,25 @@ fn canvas(
     // 見開きをまたいだ範囲はページごとのポリゴンに分割されているので、各ページに描く。
     if this.tool == Tool::ColorMatch {
         if let Some(poly) = &this.color_poly {
+            for (page_index, pts) in &poly.polys {
+                if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == *page_index) {
+                    let canvas_pts: Vec<(f32, f32)> = pts
+                        .iter()
+                        .map(|&(fx, fy)| {
+                            (
+                                f32::from(rect.origin.x) + fx * f32::from(rect.size.width),
+                                f32::from(rect.origin.y) + fy * f32::from(rect.size.height),
+                            )
+                        })
+                        .collect();
+                    row = row.child(poly_vertex_dots(&canvas_pts, COLOR_OK, 4.0, true));
+                }
+            }
+        }
+    }
+    // 陰影除去: 複数の確認済み範囲をすべて緑の閉じた輪郭で描く
+    if this.tool == Tool::ShadowRemove {
+        for poly in &this.shadow_polys {
             for (page_index, pts) in &poly.polys {
                 if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == *page_index) {
                     let canvas_pts: Vec<(f32, f32)> = pts
@@ -6122,6 +6497,7 @@ fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         Tool::SpotRemove,
         Tool::Resize,
         Tool::ColorMatch,
+        Tool::ShadowRemove,
         Tool::Watermark,
         Tool::GapFill,
         Tool::Insert,
@@ -6200,7 +6576,11 @@ fn color_shape_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> i
         if n >= 3 {
             row = row.child(tool_button("cm-poly-done", "確定", true, cx, |this, _ev, window, cx| {
                 if let Some(fh) = this.freehand.take() {
-                    this.finalize_color_poly(&fh, window);
+                    if this.tool == Tool::ShadowRemove {
+                        this.finalize_shadow_poly(&fh, window);
+                    } else {
+                        this.finalize_color_poly(&fh, window);
+                    }
                 }
                 cx.notify();
             }));
@@ -6318,7 +6698,7 @@ fn insert_size_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> i
 fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     // 地色統一は「範囲の形」行 + 状態行、透かし除去は「モード」行 + 状態行の 2 行構成
     let mut bar = div().flex().flex_col();
-    if this.tool == Tool::ColorMatch {
+    if this.tool == Tool::ColorMatch || this.tool == Tool::ShadowRemove {
         bar = bar.child(color_shape_row(this, cx));
     } else if this.tool == Tool::Watermark {
         bar = bar.child(watermark_mode_row(this, cx));
@@ -6626,6 +7006,98 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                         }),
                 );
         }
+        Tool::ShadowRemove => {
+            // モードを明示的に切り替える（基準色の誤サンプル防止）
+            let region_total: usize = this
+                .shadow_polys
+                .iter()
+                .map(|p| p.polys.iter().map(|(_, pts)| pts.len()).sum::<usize>())
+                .sum();
+            let region_count = this.shadow_polys.len();
+            row = row
+                .child(tool_button("sm-mode-color", "基準色を設定", this.shadow_mode == ShadowToolMode::BaseColor, cx, |this, _ev, _w, cx| {
+                    this.shadow_mode = ShadowToolMode::BaseColor;
+                    this.freehand = None;
+                    cx.notify();
+                }))
+                .child(tool_button("sm-mode-range", "陰影範囲を指定", this.shadow_mode == ShadowToolMode::Range, cx, |this, _ev, _w, cx| {
+                    this.shadow_mode = ShadowToolMode::Range;
+                    this.freehand = None;
+                    cx.notify();
+                }))
+                .child(div().w(px(12.0)))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("基準色"))
+                .child(match this.shadow_base {
+                    Some([r, g, b]) => div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(rgb(0x000000))
+                                .bg(rgb((r as u32) << 16 | (g as u32) << 8 | b as u32)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(FG))
+                                .child(format!("#{r:02X}{g:02X}{b:02X}")),
+                        )
+                        .into_any_element(),
+                    None => div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child(match this.shadow_mode {
+                            ShadowToolMode::BaseColor => "未選択（クリックで選択）".to_string(),
+                            _ => "未選択".to_string(),
+                        })
+                        .into_any_element(),
+                })
+                .child(div().w(px(12.0)))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("陰影範囲"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(if region_count > 0 { 0x3fb950 } else { FG_DIM }))
+                        .child(if region_count == 0 {
+                            "未指定".to_string()
+                        } else if region_count == 1 {
+                            format!("{} 頂点（1 エリア）", region_total)
+                        } else {
+                            format!("{} 頂点・{} エリア", region_total, region_count)
+                        }),
+                )
+                .child(tool_button("sm-clear", "クリア", false, cx, |this, _ev, _w, cx| {
+                    this.shadow_base = None;
+                    this.shadow_polys.clear();
+                    this.freehand = None;
+                    this.drag = None;
+                    cx.notify();
+                }))
+                .child(div().w(px(12.0)))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("補正率"))
+                .child(stepper("sm-rate-m10", "−10%", ParamNudge::ShadowStrength(-10), cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FG))
+                        .child(format!("{}%", this.shadow_strength_pct)),
+                )
+                .child(stepper("sm-rate-p10", "+10%", ParamNudge::ShadowStrength(10), cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child(match this.shadow_mode {
+                            ShadowToolMode::BaseColor => "影の無い紙の色をクリックで選択".to_string(),
+                            ShadowToolMode::Range => "影の範囲をドラッグ指定（複数追加可）→ 補正率を設定して「適用」".to_string(),
+                        }),
+                );
+        }
         Tool::Watermark => {
             row = row
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("マスク"))
@@ -6810,11 +7282,13 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
             | Tool::Denoise
             | Tool::Resize
             | Tool::ColorMatch
+            | Tool::ShadowRemove
     ) {
         row = row.child(
             tool_button("apply", busy_label(this, apply_label), true, cx, |this, _ev, _w, cx| {
                 match this.tool {
                     Tool::ColorMatch => this.apply_color_match(cx),
+                    Tool::ShadowRemove => this.apply_shadow_match(cx),
                     Tool::Align => this.apply_align(cx),
                     Tool::Warp => this.apply_warp(cx),
                     _ => this.apply_param_tool(cx),
