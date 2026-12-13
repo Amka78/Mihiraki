@@ -6838,22 +6838,6 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
     bar.child(row).into_any_element()
 }
 
-/// 「単独表示/見開きに戻す」トグル。選択中ページが対象。
-fn single_toggle_button(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
-    let label = match this
-        .selected
-        .and_then(|i| this.page_at(i))
-        .and_then(|id| this.book.page(id))
-    {
-        Some(page) if page.is_single_display() => "見開きに戻す",
-        _ => "単独表示",
-    };
-    tool_button("toggle-single", label, false, cx, |this, _ev, _w, cx| {
-        this.toggle_single_selected();
-        cx.notify();
-    })
-}
-
 /// 表示方法（フィット / 原寸）と縮小基準ページの状態表示。
 /// 基準ページの設定はページ一覧の右クリック コンテキストメニュー（「このページを基準」）から行う。
 fn display_control(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
@@ -6892,7 +6876,9 @@ fn display_control(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> i
         .child(div().text_xs().text_color(rgb(FG_DIM)).child(basis_text))
 }
 
-/// 編集ツールバー: 表示・ツール・undo/redo（+ 編集行・パラメータ行）
+/// 編集ツールバー: 表示・ツール（+ 編集行・パラメータ行）。
+/// undo/redo・単独表示はツールバーに置かず、キー（U / Shift+U / S）と
+/// メニューバー（編集 / 表示）からのみ操作する（2026-12-13 ツールバーのボタンを削除）。
 fn toolbar(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     let mut bar = div()
         .flex()
@@ -6910,17 +6896,7 @@ fn toolbar(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Into
             .px_3()
             .h(px(TOOLBAR_R1_H))
             .child(display_control(this, cx))
-            .child(tool_group(this, cx))
-            .child(single_toggle_button(this, cx))
-            .child(div().flex_1())
-            .child(tool_button("undo", "戻す", false, cx, |this, _ev, _w, cx| {
-                this.undo_visible();
-                cx.notify();
-            }))
-            .child(tool_button("redo", "やり直し", false, cx, |this, _ev, _w, cx| {
-                this.redo_visible();
-                cx.notify();
-            })),
+            .child(tool_group(this, cx)),
     );
 
     bar = bar.child(edit_row(this, cx));
