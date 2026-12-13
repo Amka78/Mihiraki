@@ -4214,6 +4214,7 @@ fn menu_bar(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoEle
         (MenuId::Help, "menu-help", "ヘルプ"),
     ] {
         let open = this.menu_open == Some(menu);
+        // ボタンの背景は透明（外枠の箱が上の罫線とかぶらない）。開閉は文字色（FG/FG_DIM）で示す。
         let mut title = div()
             .id(id)
             .relative()
@@ -4221,10 +4222,8 @@ fn menu_bar(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoEle
             .flex()
             .items_center()
             .px_2()
-            .rounded_sm()
             .text_xs()
             .text_color(rgb(if open { FG } else { FG_DIM }))
-            .bg(rgb(if open { BG_CANVAS } else { BG_PANEL }))
             .on_mouse_down(MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
                 cx.stop_propagation();
                 this.menu_open = if this.menu_open == Some(menu) { None } else { Some(menu) };
@@ -4238,12 +4237,23 @@ fn menu_bar(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoEle
             }))
             .child(label);
         if open {
-            // ドロップダウンはタイトル直下へ。deferred で最前面、anchored で画面端に収める
-            title = title.child(deferred(
-                anchored()
-                    .offset(Point::new(px(0.0), px(MENU_H)))
-                    .child(menu_panel(menu, this, cx)),
-            ));
+            // ドロップダウンはタイトル上端・左端に置いた 0×0 の絶対配置アンカーから
+            // MENU_H（= ボタン高さ）だけ下へ張り出す。タイトルの items_center などの
+            // フレックス整列の影響を受けないため、ボタンのすぐ下に確定する。
+            // deferred で最前面、anchored で画面端に収める。
+            title = title.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .w(px(0.0))
+                    .h(px(0.0))
+                    .child(deferred(
+                        anchored()
+                            .offset(Point::new(px(0.0), px(MENU_H)))
+                            .child(menu_panel(menu, this, cx)),
+                    )),
+            );
         }
         row = row.child(title);
     }
