@@ -257,6 +257,33 @@ struct CtxMenu {
     pos: Point<Pixels>,
 }
 
+/// 領域（地色統一・陰影除去）の右クリックで開くコンテキストメニュー。
+#[derive(Clone, Copy)]
+struct RegionCtx {
+    /// 対象領域の index（選択中のツールの領域リスト）
+    region: usize,
+    /// メニューを表示するカーソル位置（ウィンドウ座標）
+    pos: Point<Pixels>,
+}
+
+/// 領域の平行移動（ドラッグ）中。選択中の領域をまとめて移動する。
+#[derive(Clone, Copy)]
+struct RegionDrag {
+    /// 直前のカーソル位置（ウィンドウ座標）
+    last: Point<Pixels>,
+}
+
+/// 領域の頂点変形（ドラッグ）中。クリックした頂点をカーソルへ追従させる。
+#[derive(Clone, Copy)]
+struct VertexDrag {
+    /// 対象領域の index（選択中のツールの領域リスト）
+    region: usize,
+    /// 頂点が載っているページ index
+    page: usize,
+    /// 頂点の index（そのページのポリゴン内）
+    vertex: usize,
+}
+
 /// 縦位置整列: 基準ページで検出した基準線（正規化矩形 + 画像高さで正規化した縦位置 0..1）
 #[derive(Clone)]
 struct AlignRef {
@@ -444,6 +471,10 @@ const PULL_MIN_DRAG: f32 = 6.0;
 const PULL_CLOSE_DIST: f32 = 12.0;
 /// 地色統一: 円の多角形近似の分割数
 const CIRCLE_SEGMENTS: u32 = 32;
+/// キャンバス上の確定済みガイド・領域の「有効」色（緑）
+const COLOR_OK: u32 = 0x3fb950;
+/// キャンバス上の選択中領域の色（白い紙・暗い画面のどちらでも目立つ暖色）
+const COLOR_SEL: u32 = 0xff5533;
 /// 透かし除去: 適用強度の初期値
 const WM_STRENGTH_DEFAULT: f32 = 1.0;
 /// 透かし除去: 適用強度の増減ステップ
@@ -498,8 +529,8 @@ struct SpreadWindow {
     freehand: Option<FreehandState>,
     /// 地色統一: 基点色（ページをクリックしてサンプル）
     base_color: Option<[u8; 3]>,
-    /// 地色統一: 確定済みの適用範囲（正規化座標）
-    color_poly: Option<ColorPoly>,
+    /// 地色統一: 確定済みの適用範囲（複数エリア。確定するたびに追加される）
+    color_polys: Vec<ColorPoly>,
     /// 地色統一: 現在の作業モード（基点色サンプル / 除外色 / 範囲指定）
     color_mode: ColorToolMode,
     /// 地色統一: 範囲の指定方法（フリーハンド / 矩形 / 円 / 多点）
@@ -516,6 +547,14 @@ struct SpreadWindow {
     shadow_polys: Vec<ColorPoly>,
     /// 陰影除去: 補正率（0..100%）
     shadow_strength_pct: i32,
+    /// 領域（地色統一・陰影除去）: 選択中の領域 index（アクティブなツールの領域リスト）
+    region_sel: Vec<usize>,
+    /// 領域: 平行移動のドラッグ中（選択中の領域をまとめて移動）
+    region_drag: Option<RegionDrag>,
+    /// 領域: 頂点変形のドラッグ中
+    vertex_drag: Option<VertexDrag>,
+    /// 領域: 右クリック コンテキストメニュー（この領域を削除）
+    region_ctx: Option<RegionCtx>,
     /// 透かし除去: 作業モード（切り出し / サンプル追加）
     watermark_mode: WatermarkToolMode,
     /// 透かし除去: 切り出した範囲（正規化 x, y, w, h）
@@ -677,7 +716,7 @@ impl SpreadWindow {
             scroll_x: 0.0,
             scroll_y: 0.0,
             base_color: None,
-            color_poly: None,
+            color_polys: Vec::new(),
             color_mode: ColorToolMode::BaseColor,
             range_shape: RangeShape::Freehand,
             exclude_colors: Vec::new(),
@@ -686,6 +725,10 @@ impl SpreadWindow {
             shadow_base: None,
             shadow_polys: Vec::new(),
             shadow_strength_pct: SHADOW_STRENGTH_DEFAULT,
+            region_sel: Vec::new(),
+            region_drag: None,
+            vertex_drag: None,
+            region_ctx: None,
             watermark_mode: WatermarkToolMode::Cutout,
             watermark_rect: None,
             watermark_crops: Vec::new(),
@@ -1239,6 +1282,12 @@ impl SpreadWindow {
         self.tool = tool;
         self.drag = None;
         self.freehand = None;
+        // 領域の選択・ドラッグ・右クリックメニューはツール切替で解除
+        // （領域そのもの（地色範囲・陰影範囲）はセッション状態として保持する）
+        self.region_sel.clear();
+        self.region_drag = None;
+        self.vertex_drag = None;
+        self.region_ctx = None;
         // トリミングの青枠はツールを離れたら破棄する（再選択で作り直し）
         if tool != Tool::Crop {
             self.crop = None;
@@ -2046,15 +2095,21 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.status = Some(format!("基点色を選択: #{r:02X}{g:02X}{b:02X}"));
     }
 
-    /// 範囲をページごとの正規化多角形として確定する（適用率は範囲を替えても保持される）。
-    fn set_color_poly(&mut self, polys: Vec<(usize, Vec<(f32, f32)>)>, message: String) {
-        self.color_poly = Some(ColorPoly { polys });
-        self.status = Some(message);
+    /// 地色統一: 確定した囲い（ページ分割済み）を範囲リストへ追加して選択する。
+    /// 複数エリアを重ねて指定できる（新しい囲いは置き換えではなく追加）。
+    fn add_color_poly(&mut self, polys: Vec<(usize, Vec<(f32, f32)>)>, done_label: &str) {
+        let idx = self.color_polys.len();
+        self.color_polys.push(ColorPoly { polys });
+        self.region_sel.clear();
+        self.region_sel.push(idx);
+        self.status = Some(format!(
+            "地色範囲 {} エリア目を追加（{done_label}）。適用率を設定して「適用」で基点色へ近づけます",
+            idx + 1
+        ));
     }
 
-    /// 範囲指定が無効だったことを知らせる（確定済みの囲いも消す）。
+    /// 範囲指定が無効だったことを知らせる（確定済みの囲いは保持する）。
     fn invalid_color_poly(&mut self, message: impl Into<String>) {
-        self.color_poly = None;
         self.status = Some(message.into());
     }
 
@@ -2068,19 +2123,25 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         // ページ → 頂点リスト（ウィンドウ座標を正規化して蓄積）
         let mut by_page: Vec<(usize, Vec<(f32, f32)>)> = Vec::new();
         for &p in &fh.points {
-            match self.point_to_image(p, window) {
-                Some((idx, x, y)) => {
-                    let Some(id) = self.page_at(idx) else { continue };
-                    let (w, h) = self.page_render_dims(id);
-                    if w == 0 || h == 0 {
-                        continue;
-                    }
-                    match by_page.iter_mut().find(|(i, _)| *i == idx) {
-                        Some((_, pts)) => pts.push((x as f32 / w as f32, y as f32 / h as f32)),
-                        None => by_page.push((idx, vec![(x as f32 / w as f32, y as f32 / h as f32)])),
-                    }
+            // ページ上の頂点はそのページへ。ページの外（画面の隅など）にはみ出した頂点は
+            // 作図開始ページの端（正規化 0..1 にクランプ）へ寄せて有効にする
+            let hit = match self.point_to_image(p, window) {
+                Some((idx, x, y)) => Some((idx, x as f32, y as f32)),
+                None => match self.point_to_page_image(p, fh.page_index, window) {
+                    Some((x, y)) => Some((fh.page_index, x, y)),
+                    None => None,
+                },
+            };
+            if let Some((idx, x, y)) = hit {
+                let Some(id) = self.page_at(idx) else { continue };
+                let (w, h) = self.page_render_dims(id);
+                if w == 0 || h == 0 {
+                    continue;
                 }
-                _ => {}
+                match by_page.iter_mut().find(|(i, _)| *i == idx) {
+                    Some((_, pts)) => pts.push((x / w as f32, y / h as f32)),
+                    None => by_page.push((idx, vec![(x / w as f32, y / h as f32)])),
+                }
             }
         }
         by_page
@@ -2090,7 +2151,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     }
 
     /// フリーハンド描画をページごとの正規化多角形へ確定する。
-    /// 有効なページが 1 つも無ければ範囲をクリアし、無効だったことをステータスで知らせる。
+    /// 有効なページが 1 つも無ければ範囲を通知し、無効だったことをステータスで知らせる。
     fn finalize_color_poly(&mut self, fh: &FreehandState, window: &mut Window) {
         let polys = self.split_freehand_by_page(fh, window);
         if polys.is_empty() {
@@ -2101,15 +2162,12 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         }
         let total: usize = polys.iter().map(|(_, pts)| pts.len()).sum();
         let pages = polys.len();
-        let label = if pages >= 2 {
+        let done_label = if pages >= 2 {
             format!("{} ページにまたがる範囲（合計 {} 頂点）", pages, total)
         } else {
             format!("{} 頂点", total)
         };
-        self.set_color_poly(
-            polys,
-            format!("範囲を指定（{label}、緑の囲い）。適用率を設定して「適用」で基点色へ近づけます"),
-        );
+        self.add_color_poly(polys, &done_label);
     }
 
     /// 矩形 / 円のドラッグをページごとの正規化多角形へ変換する。
@@ -2199,7 +2257,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     }
 
     /// 矩形 / 円のドラッグを地色統一の範囲として確定する。
-    /// 有効なページが 1 つも無ければ範囲をクリアし、無効だったことをステータスで知らせる。
+    /// 有効なページが 1 つも無ければ範囲を通知し、無効だったことをステータスで知らせる。
     fn finalize_box_shape(&mut self, drag: DragState, window: &mut Window) {
         let is_circle = self.range_shape == RangeShape::Circle;
         match self.box_shape_polys(&drag, window) {
@@ -2212,19 +2270,18 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 } else {
                     "矩形".to_string()
                 };
-                self.set_color_poly(
-                    polys,
-                    format!("{label}を指定（緑の囲い）。適用率を設定して「適用」で基点色へ近づけます"),
-                );
+                self.add_color_poly(polys, &label);
             }
             Err(message) => self.invalid_color_poly(message),
         }
     }
 
-    /// 陰影除去: 確定した囲い（ページ分割済み）を陰影範囲リストへ追加する。
+    /// 陰影除去: 確定した囲い（ページ分割済み）を陰影範囲リストへ追加して選択する。
     fn add_shadow_poly(&mut self, polys: Vec<(usize, Vec<(f32, f32)>)>, done_label: &str) {
         let regions = self.shadow_polys.len() + 1;
         self.shadow_polys.push(ColorPoly { polys });
+        self.region_sel.clear();
+        self.region_sel.push(self.shadow_polys.len() - 1);
         self.status = Some(format!(
             "陰影範囲 {regions} エリア目を追加（{done_label}）。「適用」で補正します"
         ));
@@ -2277,14 +2334,20 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     /// 見開きの別ページをクリックした場合は同じ多角形へ頂点を追加し続ける
     /// （確定後に finalize_color_poly がページごとに分割する）。
     fn polygon_click(&mut self, pos: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((index, _, _)) = self.point_to_image(pos, window) else { return };
+        // ページ外のクリックは作図中のページへ寄せて続行できる（確定時にページ端へクランプされる）
+        let index = match self.point_to_image(pos, window) {
+            Some((i, _, _)) => i,
+            None => match &self.freehand {
+                Some(fh) => fh.page_index,
+                None => return,
+            },
+        };
         let continuing = matches!(&self.freehand, Some(fh) if {
             fh.page_index == index
                 || (self.current_slot().contains(&fh.page_index) && self.current_slot().contains(&index))
         });
         if !continuing {
-            // 新しい多角形を始める（表示外のページをクリックした場合など）
-            self.color_poly = None;
+            // 新しい多角形を始める（表示外のページをクリックした場合など。確認済みの範囲は保持する）
             self.freehand = Some(FreehandState {
                 page_index: index,
                 points: vec![pos],
@@ -2325,7 +2388,14 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((index, _, _)) = self.point_to_image(pos, window) else { return };
+        // ページ外のクリックは作図中のページへ寄せて続行できる（確定時にページ端へクランプされる）
+        let index = match self.point_to_image(pos, window) {
+            Some((i, _, _)) => i,
+            None => match &self.freehand {
+                Some(fh) => fh.page_index,
+                None => return,
+            },
+        };
         let continuing = matches!(&self.freehand, Some(fh) if {
             fh.page_index == index
                 || (self.current_slot().contains(&fh.page_index) && self.current_slot().contains(&index))
@@ -2366,7 +2436,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
 
     /// 地色統一: 事前設定した適用率（pull_strength_pct）で 1 回適用し、履歴へ 1 件追加する。
     /// 押すたびに同じ適用率で収束する（設定率を変えずに複数回押すと累積で近づく）。
-    /// 範囲はページごとのポリゴンに分割済みなので、各ページへ個別に適用する。
+    /// 確定済みの複数範囲（各ページのポリゴンへ分割済み）を、ページごとに 1 操作として適用する。
     /// 除外色は適用時点の一覧を op へスナップショットする（後から変えても適用済み履歴は変わらない）。
     fn apply_color_match(&mut self, cx: &mut Context<Self>) {
         let Some(base) = self.base_color else {
@@ -2374,7 +2444,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         };
-        let Some(poly) = self.color_poly.clone() else {
+        if self.color_polys.is_empty() {
             self.status = Some("「範囲を指定」で適用範囲を指定してください".to_string());
             cx.notify();
             return;
@@ -2387,19 +2457,21 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let strength = self.pull_strength_pct as f32 / 100.0;
         let mut applied = 0;
         let mut applied_pages = Vec::new();
-        for (page_index, pts) in &poly.polys {
-            let Some(id) = self.page_at(*page_index) else { continue };
-            if self.book.apply_op(
-                id,
-                EditOp::PullToBase {
-                    base,
-                    poly: pts.clone(),
-                    strength,
-                    exclude: self.exclude_colors.clone(),
-                },
-            ) {
-                applied += 1;
-                applied_pages.push(*page_index);
+        for poly in &self.color_polys {
+            for (page_index, pts) in &poly.polys {
+                let Some(id) = self.page_at(*page_index) else { continue };
+                if self.book.apply_op(
+                    id,
+                    EditOp::PullToBase {
+                        base,
+                        poly: pts.clone(),
+                        strength,
+                        exclude: self.exclude_colors.clone(),
+                    },
+                ) {
+                    applied += 1;
+                    applied_pages.push(*page_index);
+                }
             }
         }
         if applied > 0 {
@@ -2423,7 +2495,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         cx.notify();
     }
 
-    /// 一括適用: 地色統一の現在の基点色+範囲を、チェック ON ページの各ページへ適用する。
+    /// 一括適用: 地色統一の現在の基点色+全範囲を、チェック ON ページの各ページへ適用する。
     /// 範囲は正規化多角形なので、寸法の異なるチェックページにもそのまま効く。
     fn apply_color_checked(&mut self, cx: &mut Context<Self>) {
         let indices = self.checked_indices();
@@ -2437,7 +2509,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         };
-        let Some(poly) = self.color_poly.clone() else {
+        if self.color_polys.is_empty() {
             self.status = Some("「範囲を指定」で適用範囲を指定してください".to_string());
             cx.notify();
             return;
@@ -2448,20 +2520,22 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             return;
         }
         let strength = self.pull_strength_pct as f32 / 100.0;
+        // 確定済みの全範囲を各チェックページへ適用する
         let mut ops = Vec::new();
         for &pageno in &indices {
             let Some(id) = self.page_at(pageno) else { continue };
-            // チェックページごとに、確定済みの各範囲（全ページ分の多角形）を適用する
-            for (_, pts) in &poly.polys {
-                ops.push((
-                    id,
-                    EditOp::PullToBase {
-                        base,
-                        poly: pts.clone(),
-                        strength,
-                        exclude: self.exclude_colors.clone(),
-                    },
-                ));
+            for poly in &self.color_polys {
+                for (_, pts) in &poly.polys {
+                    ops.push((
+                        id,
+                        EditOp::PullToBase {
+                            base,
+                            poly: pts.clone(),
+                            strength,
+                            exclude: self.exclude_colors.clone(),
+                        },
+                    ));
+                }
             }
         }
         if ops.is_empty() {
@@ -2998,6 +3072,165 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         None
     }
 
+    // ---- 領域（地色統一・陰影除去）の選択・移動・頂点変形・削除 ----
+
+    /// アクティブなツールの領域リスト（地色統一 / 陰影除去のみ）。
+    fn region_list(&self) -> Option<&Vec<ColorPoly>> {
+        match self.tool {
+            Tool::ColorMatch => Some(&self.color_polys),
+            Tool::ShadowRemove => Some(&self.shadow_polys),
+            _ => None,
+        }
+    }
+
+    fn region_list_mut(&mut self) -> Option<&mut Vec<ColorPoly>> {
+        match self.tool {
+            Tool::ColorMatch => Some(&mut self.color_polys),
+            Tool::ShadowRemove => Some(&mut self.shadow_polys),
+            _ => None,
+        }
+    }
+
+    /// 領域を選択する。toggle（Ctrl/Shift 押下）なら追加・解除、そうでなければ単一選択へ切替。
+    fn select_region(&mut self, r: usize, toggle: bool) {
+        if toggle {
+            if let Some(i) = self.region_sel.iter().position(|&x| x == r) {
+                self.region_sel.remove(i);
+            } else {
+                self.region_sel.push(r);
+            }
+        } else {
+            self.region_sel.clear();
+            self.region_sel.push(r);
+        }
+    }
+
+    /// キャンバス位置がどの領域の頂点に当たるか:
+    /// (領域 index, ページ index, 頂点 index)。10px 以内の頂点を返す（無ければ None）。
+    fn vertex_at(&mut self, p: Point<Pixels>, window: &mut Window) -> Option<(usize, usize, usize)> {
+        const VERTEX_GRAB_R: f32 = 10.0;
+        let px = f32::from(p.x);
+        let py = f32::from(p.y) - HEADER_H;
+        let tiles = self.canvas_tiles(window);
+        let list = self.region_list()?;
+        for (r, poly) in list.iter().enumerate() {
+            for (page, pts) in &poly.polys {
+                let Some((_, rect)) = tiles.iter().find(|(t, _)| t == page) else { continue };
+                let canvas_pts = poly_canvas_pts(rect, pts);
+                for (v, &(vx, vy)) in canvas_pts.iter().enumerate() {
+                    if (vx - px).powi(2) + (vy - py).powi(2) <= VERTEX_GRAB_R * VERTEX_GRAB_R {
+                        return Some((r, *page, v));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// キャンバス位置がどの領域に当たるか（内部 or 輪郭の 8px 以内）。無ければ None。
+    fn region_at(&mut self, p: Point<Pixels>, window: &mut Window) -> Option<usize> {
+        const EDGE_R: f32 = 8.0;
+        let px = f32::from(p.x);
+        let py = f32::from(p.y) - HEADER_H;
+        let tiles = self.canvas_tiles(window);
+        let list = self.region_list()?;
+        for (r, poly) in list.iter().enumerate() {
+            for (page, pts) in &poly.polys {
+                let Some((_, rect)) = tiles.iter().find(|(t, _)| t == page) else { continue };
+                let canvas_pts = poly_canvas_pts(rect, pts);
+                if point_in_poly_canvas(px, py, &canvas_pts) {
+                    return Some(r);
+                }
+                // 細い範囲でも掴めるよう輪郭の近傍も当たりにする
+                let n = canvas_pts.len();
+                for i in 0..n {
+                    if dist_to_segment(px, py, canvas_pts[i], canvas_pts[(i + 1) % n]) <= EDGE_R {
+                        return Some(r);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// 選択中の領域をキャンバス座標の移動量で平行移動する。
+    /// 各ページのタイル幅で正規化シフトへ変換して適用し、領域全体が 0..1 に収まるようクランプする。
+    fn move_selected_regions(&mut self, dx: f32, dy: f32, window: &mut Window) {
+        let tiles = self.canvas_tiles(window);
+        let sel = self.region_sel.clone();
+        let Some(list) = self.region_list_mut() else { return };
+        for r in sel {
+            let Some(poly) = list.get_mut(r) else { continue };
+            for (page, pts) in &mut poly.polys {
+                let Some((_, rect)) = tiles.iter().find(|(t, _)| t == page) else { continue };
+                let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height));
+                if rw <= 0.0 || rh <= 0.0 {
+                    continue;
+                }
+                let (dnx, dny) = (dx / rw, dy / rh);
+                let (mut min_x, mut max_x, mut min_y, mut max_y) =
+                    (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
+                for &(fx, fy) in pts.iter() {
+                    min_x = min_x.min(fx);
+                    max_x = max_x.max(fx);
+                    min_y = min_y.min(fy);
+                    max_y = max_y.max(fy);
+                }
+                let dcx = dnx.clamp(-min_x, 1.0 - max_x);
+                let dcy = dny.clamp(-min_y, 1.0 - max_y);
+                for pt in pts.iter_mut() {
+                    pt.0 += dcx;
+                    pt.1 += dcy;
+                }
+            }
+        }
+    }
+
+    /// 領域を削除する（右クリック メニュー）。選択 index も調整する。
+    fn delete_region(&mut self, r: usize, cx: &mut Context<Self>) {
+        self.region_ctx = None;
+        let removed = match self.tool {
+            Tool::ColorMatch => (r < self.color_polys.len()).then(|| self.color_polys.remove(r)),
+            Tool::ShadowRemove => (r < self.shadow_polys.len()).then(|| self.shadow_polys.remove(r)),
+            _ => None,
+        };
+        if removed.is_some() {
+            self.region_sel.retain(|&x| x != r);
+            for s in self.region_sel.iter_mut() {
+                if *s > r {
+                    *s -= 1;
+                }
+            }
+            self.status = Some("領域を削除しました".to_string());
+        }
+        cx.notify();
+    }
+
+    /// キャンバスでの右クリック。範囲モードの領域に当たれば「この領域を削除」メニューを開く。
+    fn canvas_right_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_processing() {
+            return;
+        }
+        self.region_ctx = None;
+        if self.page_count() == 0 {
+            return;
+        }
+        let in_range = match self.tool {
+            Tool::ColorMatch => self.color_mode == ColorToolMode::Range,
+            Tool::ShadowRemove => self.shadow_mode == ShadowToolMode::Range,
+            _ => false,
+        };
+        if in_range
+            && let Some(r) = self.region_at(ev.position, window)
+        {
+            self.region_ctx = Some(RegionCtx {
+                region: r,
+                pos: ev.position,
+            });
+        }
+        cx.notify();
+    }
+
     fn canvas_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // 処理中は全面スクリムが受け取るが、念のため二重にガードする
         if self.is_processing() {
@@ -3005,6 +3238,34 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         }
         if self.page_count() == 0 {
             return;
+        }
+        // 領域（地色統一・陰影除去の範囲モード）: クリックが既存領域の頂点/内部に当たれば
+        // 頂点変形・選択・移動を開始する（空き領域クリックは従来どおり新規作図へ）
+        let in_range = match self.tool {
+            Tool::ColorMatch => self.color_mode == ColorToolMode::Range,
+            Tool::ShadowRemove => self.shadow_mode == ShadowToolMode::Range,
+            _ => false,
+        };
+        if in_range {
+            // 頂点ヒットが最優先（頂点ドラッグで変形）。その領域だけを選択する
+            if let Some((r, page, v)) = self.vertex_at(ev.position, window) {
+                self.vertex_drag = Some(VertexDrag { region: r, page, vertex: v });
+                self.select_region(r, false);
+                self.drag = None;
+                self.freehand = None;
+                cx.notify();
+                return;
+            }
+            // 領域の内部/輪郭ヒット: 選択（Ctrl/Shift で追加・解除）+ まとめて移動
+            if let Some(r) = self.region_at(ev.position, window) {
+                let toggle = ev.modifiers.control || ev.modifiers.shift;
+                self.select_region(r, toggle);
+                self.region_drag = Some(RegionDrag { last: ev.position });
+                self.drag = None;
+                self.freehand = None;
+                cx.notify();
+                return;
+            }
         }
         match self.tool {
             Tool::None => {
@@ -3136,8 +3397,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 ColorToolMode::Range => match self.range_shape {
                     RangeShape::Freehand => {
                         if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
-                            // 新しい範囲を描き直すため、確定済みの囲いを一旦消す
-                            self.color_poly = None;
+                            // 新しい囲いを描き始める（確認済みの範囲は保持して追加していく）
                             self.freehand = Some(FreehandState {
                                 page_index: index,
                                 points: vec![ev.position],
@@ -3149,7 +3409,6 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     }
                     RangeShape::Rect | RangeShape::Circle => {
                         if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
-                            self.color_poly = None;
                             self.drag = Some(DragState {
                                 page_index: index,
                                 start: ev.position,
@@ -3273,6 +3532,43 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             });
             cx.notify();
             return;
+        }
+        // 領域（地色統一・陰影除去）: 選択中をまとめて移動 / 頂点変形。新規作図より優先する
+        if self.tool == Tool::ColorMatch || self.tool == Tool::ShadowRemove {
+            if let Some(mut rd) = self.region_drag {
+                let dx = f32::from(ev.position.x) - f32::from(rd.last.x);
+                let dy = f32::from(ev.position.y) - f32::from(rd.last.y);
+                rd.last = ev.position;
+                self.region_drag = Some(rd);
+                if dx != 0.0 || dy != 0.0 {
+                    self.move_selected_regions(dx, dy, window);
+                    cx.notify();
+                }
+                return;
+            }
+            if let Some(vd) = self.vertex_drag {
+                if let Some((x, y)) = self.point_to_page_image(ev.position, vd.page, window) {
+                    let (w, h) = match self.page_at(vd.page) {
+                        Some(id) => self.page_render_dims(id),
+                        None => (0, 0),
+                    };
+                    if w > 0 && h > 0 {
+                        let (nx, ny) = (
+                            (x / w as f32).clamp(0.0, 1.0),
+                            (y / h as f32).clamp(0.0, 1.0),
+                        );
+                        if let Some(poly) = self.region_list_mut().and_then(|l| l.get_mut(vd.region))
+                            && let Some((_, pts)) = poly.polys.iter_mut().find(|(p, _)| *p == vd.page)
+                            && let Some(pt) = pts.get_mut(vd.vertex)
+                        {
+                            pt.0 = nx;
+                            pt.1 = ny;
+                        }
+                    }
+                }
+                cx.notify();
+                return;
+            }
         }
         // 地色統一・陰影除去: フリーハンド形状のときだけ一定間隔で頂点を蓄積する（多点はクリックのみ）
         let freehand_active = (self.tool == Tool::ColorMatch
@@ -3422,6 +3718,13 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     fn canvas_mouse_up(&mut self, _ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         // 処理中は全面スクリムが受け取るが、念のため二重にガードする
         if self.is_processing() {
+            return;
+        }
+        // 領域の平行移動 / 頂点変形の終了（選択操作は mouse_down で完了済み）
+        if self.region_drag.is_some() || self.vertex_drag.is_some() {
+            self.region_drag = None;
+            self.vertex_drag = None;
+            cx.notify();
             return;
         }
         // 地色統一（範囲モード）: 形状に応じて範囲を確定する。小さすぎる指定は無効と知らせる
@@ -3594,7 +3897,12 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.crop_adjust = None;
         self.gap_bands = None;
         self.freehand = None;
-        self.color_poly = None;
+        self.color_polys.clear();
+        self.shadow_polys.clear();
+        self.region_sel.clear();
+        self.region_drag = None;
+        self.vertex_drag = None;
+        self.region_ctx = None;
         self.spot_applied = None;
         self.watermark_crops.clear();
         self.align_ref = None;
@@ -3673,7 +3981,12 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.crop_adjust = None;
         self.gap_bands = None;
         self.freehand = None;
-        self.color_poly = None;
+        self.color_polys.clear();
+        self.shadow_polys.clear();
+        self.region_sel.clear();
+        self.region_drag = None;
+        self.vertex_drag = None;
+        self.region_ctx = None;
         self.spot_applied = None;
         self.watermark_crops.clear();
         self.align_ref = None;
@@ -3725,7 +4038,12 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.crop_adjust = None;
         self.gap_bands = None;
         self.freehand = None;
-        self.color_poly = None;
+        self.color_polys.clear();
+        self.shadow_polys.clear();
+        self.region_sel.clear();
+        self.region_drag = None;
+        self.vertex_drag = None;
+        self.region_ctx = None;
         self.spot_applied = None;
         self.watermark_crops.clear();
         self.align_ref = None;
@@ -3778,7 +4096,12 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.crop_adjust = None;
         self.gap_bands = None;
         self.freehand = None;
-        self.color_poly = None;
+        self.color_polys.clear();
+        self.shadow_polys.clear();
+        self.region_sel.clear();
+        self.region_drag = None;
+        self.vertex_drag = None;
+        self.region_ctx = None;
         self.spot_applied = None;
         self.watermark_crops.clear();
         self.align_ref = None;
@@ -4052,7 +4375,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.crop_adjust = None;
         self.flip_spread = false;
         self.base_color = None;
-        self.color_poly = None;
+        self.color_polys.clear();
         self.gap_bands = None;
         self.deskew_mode = DeskewMode::Manual;
         self.deskew_line = None;
@@ -4062,6 +4385,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.warp_detect = None;
         self.menu_open = None;
         self.ctx_menu = None;
+        self.region_ctx = None;
         self.help_panel = false;
         self.color_mode = ColorToolMode::BaseColor;
         self.range_shape = RangeShape::Freehand;
@@ -4071,6 +4395,9 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.shadow_base = None;
         self.shadow_polys.clear();
         self.shadow_strength_pct = SHADOW_STRENGTH_DEFAULT;
+        self.region_sel.clear();
+        self.region_drag = None;
+        self.vertex_drag = None;
         self.insert_before = true;
         self.insert_color = None;
         self.insert_w = 1000;
@@ -4787,6 +5114,10 @@ impl Render for SpreadWindow {
                     this.ctx_menu = None;
                     cx.notify();
                 }
+                if this.region_ctx.is_some() {
+                    this.region_ctx = None;
+                    cx.notify();
+                }
             }))
             // ページ並べ替えドラッグがドロップされずに終わった（キャンセル）場合の後始末。
             // バブルの末尾なのでドロップ成功時は on_drop 側で既に状態がクリア済み
@@ -4828,8 +5159,12 @@ impl Render for SpreadWindow {
                 if this.path_input_active || this.open_panel {
                     this.handle_path_key(ev, cx);
                 } else if ev.keystroke.key.as_str() == "escape" {
-                    // Esc は手前から: コンテキストメニュー → メニュー → ヘルプ → 書き出しダイアログ
-                    if this.ctx_menu.is_some() {
+                    // Esc は手前から: 領域メニュー → コンテキストメニュー → メニュー → ヘルプ → 書き出し
+                    if this.region_ctx.is_some() {
+                        this.region_ctx = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if this.ctx_menu.is_some() {
                         this.ctx_menu = None;
                         cx.stop_propagation();
                         cx.notify();
@@ -4877,6 +5212,12 @@ impl Render for SpreadWindow {
             // ページ一覧の右クリック コンテキストメニュー（カーソル位置に開く）
             .child(if let Some(m) = &self.ctx_menu {
                 deferred(anchored().position(m.pos).child(ctx_menu_panel(self, cx))).into_any_element()
+            } else {
+                div().into_any_element()
+            })
+            // 領域（地色統一・陰影除去）の右クリック コンテキストメニュー（この領域を削除）
+            .child(if let Some(m) = &self.region_ctx {
+                deferred(anchored().position(m.pos).child(region_menu_panel(self, m.region, cx))).into_any_element()
             } else {
                 div().into_any_element()
             })
@@ -5259,6 +5600,45 @@ fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
     panel
 }
 
+/// 領域（地色統一・陰影除去）の右クリック コンテキストメニュー（この領域を削除）。
+/// `deferred(anchored().position(カーソル位置))` で開く。
+fn region_menu_panel(this: &SpreadWindow, region: usize, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    let region_label = if this.tool == Tool::ShadowRemove {
+        "陰影範囲"
+    } else {
+        "地色範囲"
+    };
+    let mut items: Vec<AnyElement> = Vec::new();
+    items.push(
+        menu_item(
+            "rg-delete",
+            format!("{} #{} を削除", region_label, region + 1),
+            "",
+            cx,
+            move |this, _w, cx| {
+                this.region_ctx = None;
+                this.delete_region(region, cx);
+            },
+        )
+        .into_any_element(),
+    );
+    let mut panel = div()
+        .occlude()
+        .flex()
+        .flex_col()
+        .min_w(px(180.0))
+        .py_1()
+        .rounded_sm()
+        .bg(rgb(BG_PANEL))
+        .border_1()
+        .border_color(rgb(0x000000))
+        .on_mouse_down(MouseButton::Left, |_ev, _w, cx| cx.stop_propagation());
+    for item in items {
+        panel = panel.child(item);
+    }
+    panel
+}
+
 /// ヘルプ: ショートカット一覧（モーダル）。パネル外クリック・Esc・✕ で閉じる。
 fn help_dialog(cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     let keys: &[(&str, &str)] = &[
@@ -5370,6 +5750,7 @@ fn canvas(
         .min_h_0()
         .overflow_hidden()
         .on_mouse_down(MouseButton::Left, cx.listener(SpreadWindow::canvas_mouse_down))
+        .on_mouse_down(MouseButton::Right, cx.listener(SpreadWindow::canvas_right_down))
         .on_mouse_up(MouseButton::Left, cx.listener(SpreadWindow::canvas_mouse_up))
         .on_mouse_move(cx.listener(SpreadWindow::canvas_mouse_move))
         .on_scroll_wheel(cx.listener(SpreadWindow::canvas_scroll_wheel));
@@ -5462,8 +5843,7 @@ fn canvas(
         }
     }
 
-    // 地色統一・陰影除去: 描画中はアクセント色（青）、確定後は緑の閉じた輪郭で区別する。
-    const COLOR_OK: u32 = 0x3fb950;
+    // 地色統一・陰影除去: 描画中はアクセント色（青）、確定後は緑の閉じた輪郭（選択中は暖色の太線）で区別する。
     if (this.tool == Tool::ColorMatch && this.color_mode == ColorToolMode::Range)
         || (this.tool == Tool::ShadowRemove && this.shadow_mode == ShadowToolMode::Range)
     {
@@ -5526,43 +5906,17 @@ fn canvas(
             }
         }
     }
-    // 確定済みの範囲（緑の閉じた輪郭、全形状共通の正規化多角形）。
+    // 確定済みの領域（地色統一・陰影除去）。全形状共通の正規化多角形で、
     // 見開きをまたいだ範囲はページごとのポリゴンに分割されているので、各ページに描く。
-    if this.tool == Tool::ColorMatch {
-        if let Some(poly) = &this.color_poly {
-            for (page_index, pts) in &poly.polys {
-                if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == *page_index) {
-                    let canvas_pts: Vec<(f32, f32)> = pts
-                        .iter()
-                        .map(|&(fx, fy)| {
-                            (
-                                f32::from(rect.origin.x) + fx * f32::from(rect.size.width),
-                                f32::from(rect.origin.y) + fy * f32::from(rect.size.height),
-                            )
-                        })
-                        .collect();
-                    row = row.child(poly_vertex_dots(&canvas_pts, COLOR_OK, 4.0, true));
-                }
-            }
-        }
-    }
-    // 陰影除去: 複数の確認済み範囲をすべて緑の閉じた輪郭で描く
-    if this.tool == Tool::ShadowRemove {
-        for poly in &this.shadow_polys {
-            for (page_index, pts) in &poly.polys {
-                if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == *page_index) {
-                    let canvas_pts: Vec<(f32, f32)> = pts
-                        .iter()
-                        .map(|&(fx, fy)| {
-                            (
-                                f32::from(rect.origin.x) + fx * f32::from(rect.size.width),
-                                f32::from(rect.origin.y) + fy * f32::from(rect.size.height),
-                            )
-                        })
-                        .collect();
-                    row = row.child(poly_vertex_dots(&canvas_pts, COLOR_OK, 4.0, true));
-                }
-            }
+    // 未選択は緑、選択中は白の太線（= 頂点ドラッグのハンドルとしても機能する）。
+    if this.tool == Tool::ColorMatch || this.tool == Tool::ShadowRemove {
+        let regions = match this.tool {
+            Tool::ColorMatch => &this.color_polys,
+            Tool::ShadowRemove => &this.shadow_polys,
+            _ => unreachable!(),
+        };
+        for elem in region_outline_elements(&tiles, regions, &this.region_sel) {
+            row = row.child(elem);
         }
     }
 
@@ -5833,6 +6187,74 @@ fn poly_vertex_dots(points_canvas: &[(f32, f32)], color: u32, dot_px: f32, close
         );
     }
     wrap
+}
+
+/// 正規化多角形（0..1）をページタイルのキャンバス座標へ変換する（輪郭描画・ヒットテスト共用）。
+fn poly_canvas_pts(rect: &Bounds<Pixels>, pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let (rx, ry) = (f32::from(rect.origin.x), f32::from(rect.origin.y));
+    let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height));
+    pts.iter()
+        .map(|&(fx, fy)| (rx + fx * rw, ry + fy * rh))
+        .collect()
+}
+
+/// キャンバス座標の点 (x, y) が多角形（キャンバス座標の頂点列）の内部か（even-odd 規則）。
+fn point_in_poly_canvas(x: f32, y: f32, pts: &[(f32, f32)]) -> bool {
+    let n = pts.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let (x1, y1) = pts[i];
+        let (x2, y2) = pts[(i + 1) % n];
+        if (y1 > y) != (y2 > y) {
+            let t = (y - y1) / (y2 - y1);
+            if x < x1 + t * (x2 - x1) {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+/// 点 (x, y) と線分 (a)-(b) の距離（px）。
+fn dist_to_segment(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 0.0 {
+        return ((x - a.0).powi(2) + (y - a.1).powi(2)).sqrt();
+    }
+    let t = (((x - a.0) * dx + (y - a.1) * dy) / len2).clamp(0.0, 1.0);
+    let (px, py) = (a.0 + t * dx, a.1 + t * dy);
+    ((x - px).powi(2) + (y - py).powi(2)).sqrt()
+}
+
+/// 確定済み領域の輪郭要素列（未選択 = 緑、選択中 = 暖色の太線）。
+/// 選択中は頂点ドットを大きくして、頂点ドラッグのハンドルとしても機能させる。
+/// 未選択 → 選択の順で並べる（選択を前面に描く）。
+fn region_outline_elements(
+    tiles: &[(usize, Bounds<Pixels>)],
+    regions: &[ColorPoly],
+    sel: &[usize],
+) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    for selected in [false, true] {
+        for (i, poly) in regions.iter().enumerate() {
+            if sel.contains(&i) != selected {
+                continue;
+            }
+            let color = if selected { COLOR_SEL } else { COLOR_OK };
+            let dot = if selected { 5.0 } else { 4.0 };
+            for (page_index, pts) in &poly.polys {
+                if let Some((_, rect)) = tiles.iter().find(|(t, _)| t == page_index) {
+                    let canvas_pts = poly_canvas_pts(rect, pts);
+                    out.push(poly_vertex_dots(&canvas_pts, color, dot, true).into_any_element());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// 2 点間を PULL_VERTEX_STEP 間隔で補間し、終点以外を out へ追加する。
@@ -6971,20 +7393,34 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 .child(
                     div()
                         .text_xs()
-                        .text_color(rgb(if this.color_poly.is_some() { 0x3fb950 } else { FG_DIM }))
-                        .child(match &this.color_poly {
-                            Some(p) => {
-                                let total: usize = p.polys.iter().map(|(_, pts)| pts.len()).sum();
-                                let pages = p.polys.len();
-                                if pages >= 2 {
-                                    format!("{} 頂点・{} ページ（有効）", total, pages)
-                                } else {
-                                    format!("{} 頂点（有効）", total)
-                                }
+                        .text_color(rgb(if this.color_polys.is_empty() { FG_DIM } else { 0x3fb950 }))
+                        .child(if this.color_polys.is_empty() {
+                            "未指定".to_string()
+                        } else {
+                            let total: usize = this
+                                .color_polys
+                                .iter()
+                                .map(|p| p.polys.iter().map(|(_, pts)| pts.len()).sum::<usize>())
+                                .sum();
+                            let regions = this.color_polys.len();
+                            let sel = this.region_sel.len();
+                            if regions == 1 {
+                                format!("{} 頂点（1 エリア）", total)
+                            } else if sel > 0 {
+                                format!("{} 頂点・{} エリア（{} 選択中）", total, regions, sel)
+                            } else {
+                                format!("{} 頂点・{} エリア", total, regions)
                             }
-                            None => "未指定".to_string(),
                         }),
                 )
+                .child(tool_button("cm-clear", "クリア", false, cx, |this, _ev, _w, cx| {
+                    this.base_color = None;
+                    this.color_polys.clear();
+                    this.region_sel.clear();
+                    this.freehand = None;
+                    this.drag = None;
+                    cx.notify();
+                }))
                 .child(div().w(px(12.0)))
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("適用率"))
                 .child(stepper("cm-rate-m10", "−10%", ParamNudge::PullStrength(-10), cx))
@@ -7002,7 +7438,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                         .child(match this.color_mode {
                             ColorToolMode::BaseColor => "ページをクリックで基点色を選択".to_string(),
                             ColorToolMode::ExcludeColor => "クリックで除外色を追加（この色は引き寄せない）".to_string(),
-                            ColorToolMode::Range => "範囲をドラッグ指定 → 適用率を設定して「適用」".to_string(),
+                            ColorToolMode::Range => "範囲をドラッグ指定（追加可）→ 適用率を設定して「適用」".to_string(),
                         }),
                 );
         }
@@ -7068,12 +7504,18 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                         } else if region_count == 1 {
                             format!("{} 頂点（1 エリア）", region_total)
                         } else {
-                            format!("{} 頂点・{} エリア", region_total, region_count)
+                            let sel = this.region_sel.len();
+                            if sel > 0 {
+                                format!("{} 頂点・{} エリア（{} 選択中）", region_total, region_count, sel)
+                            } else {
+                                format!("{} 頂点・{} エリア", region_total, region_count)
+                            }
                         }),
                 )
                 .child(tool_button("sm-clear", "クリア", false, cx, |this, _ev, _w, cx| {
                     this.shadow_base = None;
                     this.shadow_polys.clear();
+                    this.region_sel.clear();
                     this.freehand = None;
                     this.drag = None;
                     cx.notify();
