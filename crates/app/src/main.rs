@@ -97,6 +97,8 @@ enum Tool {
     GapFill,
     /// ページ挿入: 表示中スロットの前/後へ単色ページを 1 枚挿入する（undo 対象外の構造操作）
     Insert,
+    /// ページ分割: クリックしたページを中央で左右 2 ページに分割する（undo 対象外の構造操作）
+    Split,
 }
 
 impl Tool {
@@ -117,6 +119,7 @@ impl Tool {
             Tool::Watermark => "透かし",
             Tool::GapFill => "隙間",
             Tool::Insert => "挿入",
+            Tool::Split => "分割",
         }
     }
 
@@ -143,6 +146,7 @@ impl Tool {
             Tool::Watermark => "tool-watermark",
             Tool::GapFill => "tool-gap",
             Tool::Insert => "tool-insert",
+            Tool::Split => "tool-split",
         }
     }
 }
@@ -527,6 +531,8 @@ struct SpreadWindow {
     /// ページ挿入: 幅・高さ（「基準ページに揃える」か個別ステッパーで設定）
     insert_w: u32,
     insert_h: u32,
+    /// ページ分割: クリックで選択した分割対象ページ（None = 未選択）
+    split_sel: Option<usize>,
     params: ParamState,
     /// トリミングのドラッグ中
     drag: Option<DragState>,
@@ -728,6 +734,7 @@ impl SpreadWindow {
             insert_color: None,
             insert_w: 1000,
             insert_h: 1400,
+            split_sel: None,
             params: ParamState::default(),
             drag: None,
             crop: None,
@@ -1295,6 +1302,13 @@ impl SpreadWindow {
             Tool::Insert => {
                 self.status = Some(
                     "ページ挿入は一括適用の対象外です（位置の前/後と「挿入」ボタンで行います）".to_string(),
+                );
+                cx.notify();
+            }
+            Tool::Split => {
+                self.status = Some(
+                    "ページ分割は一括適用の対象外です（ページをクリックで選択し「分割」ボタンで行います）"
+                        .to_string(),
                 );
                 cx.notify();
             }
@@ -3594,6 +3608,27 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 }
                 cx.notify();
             }
+            // ページ分割: クリックで分割対象ページを選択（パラメータ行の「分割」で確定）
+            Tool::Split => {
+                if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                    if self.book.pages().get(index).is_some_and(|p| p.is_frozen()) {
+                        self.status =
+                            Some(format!("p.{} は凍結されているため分割できません", index + 1));
+                        cx.notify();
+                        return;
+                    }
+                    // 同じページをもう一度クリックすると選択解除
+                    self.split_sel = if self.split_sel == Some(index) { None } else { Some(index) };
+                    self.status = match self.split_sel {
+                        Some(i) => Some(format!(
+                            "p.{} を分割対象に選択。パラメータ行の「分割」で中央から左右に分割します",
+                            i + 1
+                        )),
+                        None => Some("分割対象の選択を解除しました".to_string()),
+                    };
+                }
+                cx.notify();
+            }
             _ => {}
         }
     }
@@ -3997,6 +4032,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.warp_ref = None;
         self.warp_detect = None;
         self.drag = None;
+        self.split_sel = None;
 
         // 挿入ページを表示する（offset はスロット基準なので再正規化）
         self.selected = Some(index);
@@ -4079,6 +4115,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.align_ref = None;
         self.warp_ref = None;
         self.deskew_line = None;
+        self.split_sel = None;
         // 表示を維持する（アンカーしたページを含むスロットへ再正規化）
         self.offset = anchor
             .and_then(|id| new_of.get(&id).copied())
@@ -4136,6 +4173,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.align_ref = None;
         self.warp_ref = None;
         self.deskew_line = None;
+        self.split_sel = None;
         self.status = Some(format!("p.{} を複製して p.{} に挿入しました", page + 1, page + 2));
         cx.notify();
     }
@@ -4194,7 +4232,87 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.align_ref = None;
         self.warp_ref = None;
         self.deskew_line = None;
+        self.split_sel = None;
         self.status = Some(format!("p.{} を削除しました", page + 1));
+        cx.notify();
+    }
+
+    // ---- ページ分割（ツールバー「分割」）----
+
+    /// クリックで選択したページを中央で左右に分割する。undo 対象外（構造操作。
+    /// ページ挿入と同じ扱い）。分割後の 2 ページは「現在の見た目（履歴適用済み）」の
+    /// 半分を元画像とし、履歴は空で始まる（見た目を焼き込み）。
+    fn do_split(&mut self, cx: &mut Context<Self>) {
+        let Some(page) = self.split_sel else {
+            self.status = Some("分割するページをクリックで選択してください".to_string());
+            cx.notify();
+            return;
+        };
+        if page >= self.page_count() {
+            self.split_sel = None;
+            cx.notify();
+            return;
+        }
+        if self.book.pages()[page].is_frozen() {
+            self.status = Some(format!("p.{} は凍結されているため分割できません", page + 1));
+            cx.notify();
+            return;
+        }
+        // 表示維持用: 現在スプレッドの先頭ページを PageId でアンカーする
+        let anchor = self.current_slot().first().copied().and_then(|i| self.page_at(i));
+        let Some((_left_id, _right_id)) = self.book.split_page(page) else {
+            self.status = Some(format!("p.{} を分割できませんでした", page + 1));
+            self.split_sel = None;
+            cx.notify();
+            return;
+        };
+        // index がずれる状態を修正（分割位置 = page。元ページが左・右の 2 ページに置き換わる）
+        if let Some(b) = self.fit_basis
+            && b > page
+        {
+            self.fit_basis = Some(b + 1);
+        }
+        // チェック状態: 元ページのチェックを左ページへ引き継ぎ、右ページは未チェック
+        let old_checked = self.checked.get(page).copied().unwrap_or(false);
+        self.checked.remove(page.min(self.checked.len()));
+        self.checked.insert(page.min(self.checked.len()), old_checked);
+        self.checked.insert((page + 1).min(self.checked.len()), false);
+        // 選択は左ページ（元ページと同じ位置）へ
+        if let Some(s) = self.selected
+            && s > page
+        {
+            self.selected = Some(s + 1);
+        }
+        // 表示を維持する（アンカーしたページを含むスロットへ再正規化）
+        self.offset = anchor
+            .and_then(|id| self.index_of_page(id))
+            .map(|i| self.slot_index_of(i))
+            .unwrap_or(self.offset);
+        // index を持つ一時編集状態はクリア（挿入と同じ方針）
+        self.crop = None;
+        self.crop_adjust = None;
+        self.gap_bands = None;
+        self.freehand = None;
+        self.color_polys.clear();
+        self.shadow_polys.clear();
+        self.region_sel.clear();
+        self.region_drag = None;
+        self.vertex_drag = None;
+        self.region_ctx = None;
+        self.spot_applied = None;
+        self.watermark_crops.clear();
+        self.align_ref = None;
+        self.warp_ref = None;
+        self.deskew_line = None;
+        self.split_sel = None;
+        // ページ数が 1 増える（表示も 1 ページぶん増えるためスロット数を確認）
+        self.status = Some(format!(
+            "p.{} を左右 2 ページ（p.{}・p.{}）に分割しました（{} ページ）",
+            page + 1,
+            page + 1,
+            page + 2,
+            self.page_count()
+        ));
         cx.notify();
     }
 
@@ -4491,6 +4609,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.insert_color = None;
         self.insert_w = 1000;
         self.insert_h = 1400;
+        self.split_sel = None;
         self.drag_from = None;
         self.drop_at = None;
         self.watermark_mode = WatermarkToolMode::Cutout;
@@ -6031,6 +6150,28 @@ fn canvas(
         }
     }
 
+    // ページ分割: 選択中の分割対象ページを緑の枠で示す（分割位置 = 中央の縦線も表示）
+    if this.tool == Tool::Split {
+        if let Some(i) = this.split_sel {
+            if let Some((_, rect)) = tiles.iter().find(|(idx, _)| *idx == i) {
+                let (rx, ry) = (f32::from(rect.origin.x), f32::from(rect.origin.y));
+                let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height));
+                // ページの外周 = 緑の閉じた輪郭
+                let border = vec![
+                    (rx, ry),
+                    (rx + rw, ry),
+                    (rx + rw, ry + rh),
+                    (rx, ry + rh),
+                ];
+                row = row.child(poly_vertex_dots(&border, COLOR_OK, 3.0, true));
+                // 中央の分割線 = 縦の点線（左右のページに分割される位置）
+                let mid = rx + rw / 2.0;
+                let line = vec![(mid, ry + 2.0), (mid, ry + rh - 2.0)];
+                row = row.child(poly_vertex_dots(&line, COLOR_OK, 3.0, false));
+            }
+        }
+    }
+
     // スポット除去: 適用範囲（円）を表示する。
     // ホバー中は青い半透明の塗り（適用される場所）、適用済みは緑の輪郭（適用した場所）。
     const SPOT_HOVER_FILL: u32 = 0x4f9cf933;
@@ -7008,6 +7149,7 @@ fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         Tool::Watermark,
         Tool::GapFill,
         Tool::Insert,
+        Tool::Split,
     ] {
         group = group.child(tool_button(
             tool.id(),
@@ -7806,6 +7948,34 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     this.do_insert(cx);
                     cx.notify();
                 }));
+        }
+        Tool::Split => {
+            row = row
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("分割対象"))
+                .child(match this.split_sel {
+                    Some(i) => div()
+                        .text_xs()
+                        .text_color(rgb(0x3fb950))
+                        .child(format!("p.{}", i + 1))
+                        .into_any_element(),
+                    None => div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("未選択（ページをクリックで選択）")
+                        .into_any_element(),
+                })
+                .child(div().w(px(12.0)))
+                .child(tool_button("sp-do", "分割", this.split_sel.is_some(), cx, |this, _ev, _w, cx| {
+                    this.do_split(cx);
+                    cx.notify();
+                }))
+                .child(div().w(px(8.0)))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("選択ページを中央から左右 2 ページに分割（undo 対象外）"),
+                );
         }
         Tool::Align => {
             row = row
