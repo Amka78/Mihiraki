@@ -21,10 +21,14 @@ use gpui::{
 use model::book::{Book, PageId};
 use model::export::{
     ExportError, ExportFormat, ExportImageFormat, ExportOptions, FreezeResult,
-    compute_align_shifts, compute_freeze, export_book_snapshot, freeze_page_now,
+    compute_align_shifts, compute_freeze, compute_warp_shifts, export_book_snapshot,
+    freeze_page_now,
 };
 use model::load::{load_book_from, load_book_from_args};
-use model::deskew::{estimate_horiz_line_y, estimate_horiz_line_y_near, estimate_line_angle, straighten_degrees};
+use model::deskew::{
+    estimate_horiz_line_y, estimate_horiz_line_y_near, estimate_line_angle, estimate_line_curve,
+    straighten_degrees, ALIGN_SEARCH_BAND,
+};
 use model::ops::{EditOp, GapFillDir};
 use model::project::{ViewState, is_project_file, load_project, save_project};
 use model::watermark::{WatermarkTemplate, estimate_template, mask_preview};
@@ -73,6 +77,9 @@ enum Tool {
     Deskew,
     /// 縦位置整列: 基準ページの水平線の縦位置を検出し、他ページをそれに揃えて上下シフト
     Align,
+    /// 湾曲補正: 綴じ側の反りで曲がった線を含む範囲をドラッグして曲線を検出し、
+    /// 各ページの線を水平な一直線へ揃える（列ごとの上下シフト）
+    Warp,
     Crop,
     Level,
     Denoise,
@@ -94,6 +101,7 @@ impl Tool {
             Tool::None => "選択",
             Tool::Deskew => "デスキュー",
             Tool::Align => "縦整列",
+            Tool::Warp => "湾曲補正",
             Tool::Crop => "トリミング",
             Tool::Level => "レベル",
             Tool::Denoise => "ノイズ",
@@ -117,6 +125,7 @@ impl Tool {
             Tool::None => "tool-none",
             Tool::Deskew => "tool-deskew",
             Tool::Align => "tool-align",
+            Tool::Warp => "tool-warp",
             Tool::Crop => "tool-crop",
             Tool::Level => "tool-level",
             Tool::Denoise => "tool-denoise",
@@ -253,6 +262,17 @@ struct AlignRef {
     x1: f32,
     y1: f32,
     y: f32,
+}
+
+/// 湾曲補正: 基準ページで検出した曲線（正規化矩形 + 列ごとの縦位置 0..1）
+#[derive(Clone)]
+struct WarpRef {
+    page: usize,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    ys: Vec<f32>,
 }
 
 /// 隙間処理: 確定済みの帯の一覧（1 ドラッグで左ページの右帯・右ページの左帯など複数になる）
@@ -493,6 +513,10 @@ struct SpreadWindow {
     align_ref: Option<AlignRef>,
     /// 縦位置整列: 一括適用のバックグラウンド直線検出ジョブ（進捗カウンタ）
     align_detect: Option<Arc<Mutex<ExportProgress>>>,
+    /// 湾曲補正: 基準ページで検出した曲線（基準ページでドラッグして検出。別の本の読み込み・ページ挿入でクリア）
+    warp_ref: Option<WarpRef>,
+    /// 湾曲補正: 一括適用のバックグラウンド曲線検出ジョブ（進捗カウンタ）
+    warp_detect: Option<Arc<Mutex<ExportProgress>>>,
     /// メニューバー: 開いているメニュー（外クリック・Esc・項目実行で閉じる）
     menu_open: Option<MenuId>,
     /// ページ一覧の右クリック コンテキストメニュー（対象ページ + カーソル位置）
@@ -644,6 +668,8 @@ impl SpreadWindow {
             deskew_line: None,
             align_ref: None,
             align_detect: None,
+            warp_ref: None,
+            warp_detect: None,
             menu_open: None,
             ctx_menu: None,
             help_panel: false,
@@ -1036,6 +1062,7 @@ impl SpreadWindow {
     fn is_processing(&self) -> bool {
         self.batch.is_some()
             || self.align_detect.is_some()
+            || self.warp_detect.is_some()
             || matches!(self.freeze_state, FreezeState::Running(_))
             || matches!(self.export_outcome, ExportOutcome::Running(_))
     }
@@ -1049,6 +1076,10 @@ impl SpreadWindow {
         if let Some(p) = &self.align_detect {
             let p = p.lock().unwrap();
             return Some(("縦整列（直線検出）".to_string(), p.done, p.total));
+        }
+        if let Some(p) = &self.warp_detect {
+            let p = p.lock().unwrap();
+            return Some(("湾曲補正（曲線検出）".to_string(), p.done, p.total));
         }
         if let FreezeState::Running(p) = &self.freeze_state {
             let p = p.lock().unwrap();
@@ -1146,6 +1177,7 @@ impl SpreadWindow {
                 self.apply_param_checked(cx);
             }
             Tool::Align => self.apply_align_checked(cx),
+            Tool::Warp => self.apply_warp_checked(cx),
             Tool::Crop => self.apply_crop_checked(cx),
             Tool::GapFill => self.apply_gap_checked(cx),
             Tool::ColorMatch => self.apply_color_checked(cx),
@@ -1635,6 +1667,128 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         }
     }
 
+    /// 湾曲補正: ドラッグ確定で範囲内の水平線の曲線（列ごとの縦位置）を検出する。
+    /// warp_ref に保存し、適用時は各ページの曲線を「水平な一直線」に揃える。
+    fn finalize_warp_ref(&mut self, drag: DragState, window: &mut Window) {
+        let Some(id) = self.page_at(drag.page_index) else { return };
+        // アンカーページのタイル矩形（描画と同一の計算）。先に取っておく（render 借用と分離）
+        let mut hit = None;
+        for (index, r) in self.canvas_tiles(window) {
+            if index == drag.page_index {
+                hit = Some(r);
+                break;
+            }
+        }
+        let Some(rect) = hit else { return };
+        let (rx, ry) = (f32::from(rect.origin.x), f32::from(rect.origin.y));
+        let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height));
+        if rw <= 0.0 || rh <= 0.0 {
+            return;
+        }
+        let (dx0, dy0) = (f32::from(drag.start.x), f32::from(drag.start.y) - HEADER_H);
+        let (dx1, dy1) = (f32::from(drag.current.x), f32::from(drag.current.y) - HEADER_H);
+        let fx0 = ((dx0.min(dx1) - rx) / rw).clamp(0.0, 1.0);
+        let fy0 = ((dy0.min(dy1) - ry) / rh).clamp(0.0, 1.0);
+        let fx1 = ((dx0.max(dx1) - rx) / rw).clamp(0.0, 1.0);
+        let fy1 = ((dy0.max(dy1) - ry) / rh).clamp(0.0, 1.0);
+        let Some(img) = self.book.render_page(id) else { return };
+        if img.width() < 2 || img.height() < 2 {
+            return;
+        }
+        match estimate_line_curve(img, fx0, fy0, fx1, fy1) {
+            Some(ys) => {
+                let mean = ys.iter().sum::<f32>() / ys.len() as f32;
+                self.warp_ref = Some(WarpRef {
+                    page: drag.page_index,
+                    x0: fx0,
+                    y0: fy0,
+                    x1: fx1,
+                    y1: fy1,
+                    ys: ys.clone(),
+                });
+                self.status = Some(format!(
+                    "曲線を検出: p.{} 曲線の高さ {:.1}〜{:.1}%。「適用」で線を水平（高さ {:.1}%）に揃える",
+                    drag.page_index + 1,
+                    ys.iter().cloned().fold(f32::MAX, f32::min) * 100.0,
+                    ys.iter().cloned().fold(f32::MIN, f32::max) * 100.0,
+                    mean * 100.0
+                ));
+            }
+            None => {
+                self.status = Some(
+                    "水平線を検出できませんでした。文字行・罫線を含む範囲をもう一度ドラッグしてください"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    /// 湾曲補正: 対象ページごとに基準曲線と同じ横範囲・ref_y 近傍の帯の水平線の曲線を
+    /// 検出し、「そのページの線を水平な一直線にする」列ごとのシフト（dy = 平均 - 各列）から
+    /// WarpV op を組み立てる。(ops, 曲線が検出できなかったページ数) を返す。
+    /// すでに水平（シフト幅 0.5px 未満）のページは ops に含めない。
+    /// 表示中ページの同期検出用（一括適用は compute_warp_shifts をバックグラウンドで使う）。
+    fn build_warp_ops(&mut self, indices: &[usize]) -> (Vec<(PageId, EditOp)>, usize) {
+        let Some(r) = self.warp_ref.clone() else {
+            return (Vec::new(), 0);
+        };
+        let ref_y = r.ys.iter().sum::<f32>() / r.ys.len() as f32;
+        let mut ops = Vec::new();
+        let mut undetected = 0;
+        for &i in indices {
+            let Some(id) = self.page_at(i) else { continue };
+            let Some(img) = self.book.render_page(id) else {
+                undetected += 1;
+                continue;
+            };
+            let (y0b, y1b) = (
+                (ref_y - ALIGN_SEARCH_BAND).max(0.0),
+                (ref_y + ALIGN_SEARCH_BAND).min(1.0),
+            );
+            match estimate_line_curve(img, r.x0, y0b, r.x1, y1b) {
+                Some(ys) => {
+                    let h = img.height() as f32;
+                    let mean = ys.iter().sum::<f32>() / ys.len() as f32;
+                    let dy: Vec<f32> = ys.iter().map(|y| mean - y).collect();
+                    if dy.iter().map(|d| d.abs()).fold(0.0f32, f32::max) * h < 0.5 {
+                        continue;
+                    }
+                    ops.push((id, EditOp::WarpV { dy }));
+                }
+                None => undetected += 1,
+            }
+        }
+        (ops, undetected)
+    }
+
+    /// 湾曲補正「適用」: 適用範囲（表示中/左/右）のページの曲線を水平な一直線に揃える。
+    fn apply_warp(&mut self, cx: &mut Context<Self>) {
+        if self.warp_ref.is_none() {
+            self.status = Some(
+                "基準ページでドラッグして曲線（文字行・罫線）を含む範囲を指定してください".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let indices = self.scope_indices();
+        let (ops, undetected) = self.build_warp_ops(&indices);
+        if ops.is_empty() {
+            self.status = Some(if undetected > 0 {
+                format!("補正できるページがありません（{undetected} ページで曲線が検出できませんでした）")
+            } else {
+                "対象ページはすでに水平です".to_string()
+            });
+            cx.notify();
+            return;
+        }
+        let n = ops.len();
+        let mut done_message = format!("{}・湾曲補正 {n} ページを適用", self.scope_label());
+        if undetected > 0 {
+            done_message.push_str(&format!("（{undetected} ページは曲線が検出できずスキップ）"));
+        }
+        self.start_batch(cx, "湾曲補正", ops, done_message);
+    }
+
     /// 縦位置整列: 対象ページごとに基準線と同じ横範囲・ref_y 近傍の帯の水平線を検出し、
     /// 基準線との差から AlignShift op を組み立てる。(ops, 直線が検出できなかったページ数) を返す。
     /// すでに揃っているページ（シフト 0.5px 未満）は ops に含めない。
@@ -1746,6 +1900,63 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let this = cx.entity().downgrade();
         App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
             poll_align_detect(this, cx, revisions, targets, progress, done_rx).await
+        })
+        .detach();
+    }
+
+    /// 一括適用: チェック ON ページの曲線を水平な一直線に揃える（湾曲補正）。
+    /// 曲線検出には各ページのレンダリングが必要なため、スナップショットを取って
+    /// バックグラウンドで計算し（縦位置整列と同じ方式）、完了後に組み立てた ops を
+    /// メインスレッドでチャンク適用する。
+    fn apply_warp_checked(&mut self, cx: &mut Context<Self>) {
+        if self.warp_detect.is_some() || self.batch.is_some() {
+            return;
+        }
+        let Some(r) = self.warp_ref.clone() else {
+            self.status = Some(
+                "基準ページでドラッグして曲線（文字行・罫線）を含む範囲を指定してください".to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let targets = self.checked_indices();
+        if targets.is_empty() {
+            self.status = Some("チェックしたページがありません（右のページ一覧でチェックしてください）".to_string());
+            cx.notify();
+            return;
+        }
+        // 軽量スナップショット（元バイト列 + 履歴）+ 適用時の編集検出用 revision を取る
+        let snapshot = self.book.export_snapshot();
+        let revisions: Vec<u64> = self.book.pages().iter().map(|p| p.revision()).collect();
+        let progress = Arc::new(Mutex::new(ExportProgress {
+            done: 0,
+            total: targets.len(),
+        }));
+        self.warp_detect = Some(progress.clone());
+        cx.notify();
+
+        let (done_tx, done_rx) = mpsc::channel::<Vec<(usize, Vec<f32>)>>();
+        let progress2 = progress.clone();
+        let targets2 = targets.clone();
+        let (x0, x1, ref_y) = (r.x0, r.x1, r.ys.iter().sum::<f32>() / r.ys.len() as f32);
+        cx.background_executor()
+            .spawn(async move {
+                let shifts = compute_warp_shifts(
+                    &snapshot,
+                    &targets2,
+                    x0,
+                    x1,
+                    ref_y,
+                    &mut |done, total| {
+                        *progress2.lock().unwrap() = ExportProgress { done, total };
+                    },
+                );
+                let _ = done_tx.send(shifts);
+            })
+            .detach();
+        let this = cx.entity().downgrade();
+        App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
+            poll_warp_detect(this, cx, revisions, targets, progress, done_rx).await
         })
         .detach();
     }
@@ -2554,6 +2765,18 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     cx.notify();
                 }
             }
+            Tool::Warp => {
+                if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                    // 新しい範囲を描き直すため、検出済みの曲線を一旦消す
+                    self.warp_ref = None;
+                    self.drag = Some(DragState {
+                        page_index: index,
+                        start: ev.position,
+                        current: ev.position,
+                    });
+                    cx.notify();
+                }
+            }
             Tool::Crop => {
                 // 画像内クリックでページを決める。画像の外でも、既存枠の辺/角の反応領域内
                 // （±10px/±13px、枠の上側・角の外側半分は画像の外に出る）ならその枠の
@@ -2942,6 +3165,14 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         }
+        // 湾曲補正: ドラッグ確定で範囲内の水平線の曲線を検出する
+        if self.tool == Tool::Warp {
+            if let Some(drag) = self.drag.take() {
+                self.finalize_warp_ref(drag, window);
+            }
+            cx.notify();
+            return;
+        }
         // デスキュー: 直線指定モードのドラッグ確定で範囲内の直線を検出する
         if self.tool == Tool::Deskew && self.deskew_mode == DeskewMode::LineRect {
             if let Some(drag) = self.drag.take() {
@@ -3017,6 +3248,9 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.spot_applied = None;
         self.watermark_crops.clear();
         self.align_ref = None;
+        self.align_detect = None;
+        self.warp_ref = None;
+        self.warp_detect = None;
         self.drag = None;
 
         // 挿入ページを表示する（offset はスロット基準なので再正規化）
@@ -3093,6 +3327,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.spot_applied = None;
         self.watermark_crops.clear();
         self.align_ref = None;
+        self.warp_ref = None;
         self.deskew_line = None;
         // 表示を維持する（アンカーしたページを含むスロットへ再正規化）
         self.offset = anchor
@@ -3144,6 +3379,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.spot_applied = None;
         self.watermark_crops.clear();
         self.align_ref = None;
+        self.warp_ref = None;
         self.deskew_line = None;
         self.status = Some(format!("p.{} を複製して p.{} に挿入しました", page + 1, page + 2));
         cx.notify();
@@ -3196,6 +3432,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.spot_applied = None;
         self.watermark_crops.clear();
         self.align_ref = None;
+        self.warp_ref = None;
         self.deskew_line = None;
         self.status = Some(format!("p.{} を削除しました", page + 1));
         cx.notify();
@@ -3471,6 +3708,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.deskew_line = None;
         self.align_ref = None;
         self.align_detect = None;
+        self.warp_ref = None;
+        self.warp_detect = None;
         self.menu_open = None;
         self.ctx_menu = None;
         self.help_panel = false;
@@ -4017,10 +4256,104 @@ async fn poll_align_detect(
     }
 }
 
-/// 一括適用の進行ループ（start_batch の続き）。
-/// 1 チャンク = BATCH_CHUNK ページ分の履歴追記（軽量）。フレームごとに差分再合成と
-/// 進捗描画が走るため UI は固まらず、実行中はビジー表示 + 画面ロックが続く。
-/// ウィンドウが閉じられたら中断する。
+/// 湾曲補正: チェック一括適用の曲線検出ジョブ完了後、revision が一致したページだけ
+/// WarpV op を組み立てて start_batch で適用する（検出中に編集・凍結されたページはスキップ）。
+async fn poll_warp_detect(
+    this: gpui::WeakEntity<SpreadWindow>,
+    cx: &mut gpui::AsyncApp,
+    revisions: Vec<u64>,
+    targets: Vec<usize>,
+    progress: Arc<Mutex<ExportProgress>>,
+    done_rx: mpsc::Receiver<Vec<(usize, Vec<f32>)>>,
+) {
+    let mut last_seen = (0usize, 0usize);
+    loop {
+        match done_rx.try_recv() {
+            Ok(shifts) => {
+                let _ = this.update(&mut *cx, |this, cx| {
+                    this.warp_detect = None;
+                    let mut ops = Vec::new();
+                    let mut edited = 0;
+                    let mut frozen = 0;
+                    for (index, dy) in &shifts {
+                        let Some(&page_rev) = revisions.get(*index) else { continue };
+                        let Some(id) = this.page_at(*index) else { continue };
+                        if this.book.pages().get(*index).map(|p| p.revision()) != Some(page_rev) {
+                            edited += 1;
+                            continue;
+                        }
+                        // 検出中に凍結されたページは対象外（ロック）
+                        if this.book.pages().get(*index).is_some_and(|p| p.is_frozen()) {
+                            frozen += 1;
+                            continue;
+                        }
+                        ops.push((id, EditOp::WarpV { dy: dy.clone() }));
+                    }
+                    // 検出できなかった・すでに水平なページ（検出ジョブの結果に含まれない）
+                    let undetected = targets.len().saturating_sub(shifts.len());
+                    if ops.is_empty() {
+                        this.status = Some(if frozen > 0 {
+                            format!("補正できるページがありません（凍結 {frozen} ページはロックのためスキップ）")
+                        } else if undetected > 0 {
+                            format!(
+                                "補正できるページがありません（{undetected} ページは曲線が検出できないかすでに水平です）"
+                            )
+                        } else {
+                            "チェックしたページはすでに水平です".to_string()
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    let n = ops.len();
+                    let mut done_message = format!("チェック {n} ページ・湾曲補正を適用");
+                    if frozen > 0 {
+                        done_message.push_str(&format!(
+                            "（凍結 {frozen} ページはロックのためスキップ）"
+                        ));
+                    }
+                    if undetected > 0 {
+                        done_message.push_str(&format!(
+                            "（{undetected} ページは曲線が検出できないかすでに水平でスキップ）"
+                        ));
+                    }
+                    if edited > 0 {
+                        done_message.push_str(&format!("（{edited} ページは編集されたためスキップ）"));
+                    }
+                    this.start_batch(cx, "湾曲補正", ops, done_message);
+                });
+                break;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                let _ = this.update(&mut *cx, |this, cx| {
+                    this.warp_detect = None;
+                    cx.notify();
+                });
+                break;
+            }
+        }
+        let current = {
+            let p = progress.lock().unwrap();
+            (p.done, p.total)
+        };
+        if current != last_seen {
+            last_seen = current;
+            if this
+                .update(&mut *cx, |this, cx| {
+                    if this.warp_detect.is_some() {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+    }
+}
 const BATCH_CHUNK: usize = 4;
 
 async fn poll_batch_apply(this: gpui::WeakEntity<SpreadWindow>, cx: &mut gpui::AsyncApp) {
@@ -4751,6 +5084,26 @@ fn canvas(
                     (rx + r.x1 * rw, ry + r.y * rh),
                 ];
                 row = row.child(poly_vertex_dots(&pts, COLOR_OK, 4.0, false));
+            }
+        }
+    }
+    // 湾曲補正: ドラッグ中は半透明矩形、検出後は曲線ガイド（列ごとの縦位置）を描画する
+    if this.tool == Tool::Warp {
+        if let Some(drag) = &this.drag {
+            row = row.child(crop_overlay(drag));
+        }
+        if let Some(r) = &this.warp_ref {
+            if let Some((_, rect)) = tiles.iter().find(|(i, _)| *i == r.page) {
+                let (rx, ry) = (f32::from(rect.origin.x), f32::from(rect.origin.y));
+                let (rw, rh) = (f32::from(rect.size.width), f32::from(rect.size.height));
+                let n = r.ys.len().max(2) as f32;
+                let pts: Vec<(f32, f32)> = r
+                    .ys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, y)| (rx + (r.x0 + (r.x1 - r.x0) * i as f32 / (n - 1.0)) * rw, ry + y * rh))
+                    .collect();
+                row = row.child(poly_vertex_dots(&pts, COLOR_OK, 3.0, false));
             }
         }
     }
@@ -5762,6 +6115,7 @@ fn tool_group(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
     for tool in [
         Tool::Deskew,
         Tool::Align,
+        Tool::Warp,
         Tool::Crop,
         Tool::Level,
         Tool::Denoise,
@@ -6415,19 +6769,54 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     cx.notify();
                 }));
         }
+        Tool::Warp => {
+            row = row
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("曲線"))
+                .child(match &this.warp_ref {
+                    Some(r) => {
+                        let mean: f32 = r.ys.iter().sum::<f32>() / r.ys.len() as f32;
+                        let (lo, hi) = (
+                            r.ys.iter().cloned().fold(f32::MAX, f32::min),
+                            r.ys.iter().cloned().fold(f32::MIN, f32::max),
+                        );
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x3fb950))
+                            .child(format!("p.{} {:.1}〜{:.1}%（→ {:.1}%）", r.page + 1, lo * 100.0, hi * 100.0, mean * 100.0))
+                            .into_any_element()
+                    }
+                    None => div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("未設定（ページをドラッグして曲線の線を指定）")
+                        .into_any_element(),
+                })
+                .child(div().w(px(10.0)))
+                .child(tool_button("wp-clear", "クリア", false, cx, |this, _ev, _w, cx| {
+                    this.warp_ref = None;
+                    cx.notify();
+                }));
+        }
         Tool::None => {}
     }
 
     let apply_label = "適用";
     if matches!(
         this.tool,
-        Tool::Deskew | Tool::Align | Tool::Level | Tool::Denoise | Tool::Resize | Tool::ColorMatch
+        Tool::Deskew
+            | Tool::Align
+            | Tool::Warp
+            | Tool::Level
+            | Tool::Denoise
+            | Tool::Resize
+            | Tool::ColorMatch
     ) {
         row = row.child(
             tool_button("apply", busy_label(this, apply_label), true, cx, |this, _ev, _w, cx| {
                 match this.tool {
                     Tool::ColorMatch => this.apply_color_match(cx),
                     Tool::Align => this.apply_align(cx),
+                    Tool::Warp => this.apply_warp(cx),
                     _ => this.apply_param_tool(cx),
                 }
             }),
