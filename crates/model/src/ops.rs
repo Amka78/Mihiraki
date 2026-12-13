@@ -69,6 +69,16 @@ pub enum EditOp {
         /// 列ごとのシフト（正規化・長さは任意。適用時に画素列へ線形補間）
         dy: Vec<f32>,
     },
+    /// 陰影除去: ポリゴン群（polys、各正規化座標 0..1）内の「基準色 base に似ていて暗い」
+    /// 画素を、影の濃さに応じた倍率（base の輝度 ÷ 画素の輝度、上限 [`SHADOW_MAX_GAIN`]）
+    /// で明るくして base と同じ明るさへ復元する。各チャンネルへ同じ倍率なので色あいは保持。
+    /// 基準色と大きく異なる色（文字・図）や極端に暗い画素・基準色より明るい画素は変化しない。
+    /// strength は補正率 0..1（1 回で紙らしい画素をほぼ復元、押し直しで収束）。
+    ShadowRemove {
+        base: [u8; 3],
+        polys: Vec<Vec<(f32, f32)>>,
+        strength: f32,
+    },
 }
 
 /// 湾曲補正のシフト上限（高さの 20%。これを超えるシフトは検出ミスとみなしてクランプ）。
@@ -84,6 +94,11 @@ pub enum GapFillDir {
 
 /// 除外色とみなす色差のしきい値（各 RGB チャンネルの差の最大値がこの値以内）。
 const PULL_EXCLUDE_TOL: u8 = 48;
+/// 陰影除去: 補正倍率の上限（基準色の輝度 ÷ 画素の輝度。これを超える倍率はノイズ強調になるためクランプ）。
+const SHADOW_MAX_GAIN: f32 = 4.0;
+/// 陰影除去: 基準色の輝度のこの割合より暗い画素は「内容（文字など）」とみなして補正しない。
+/// （影でここまで暗くなる紙は稀で、深すぎる暗部はノイズ強調の原因になるため）。
+const SHADOW_MIN_LUM_RATIO: f32 = 0.35;
 
 impl EditOp {
     /// UI 表示用のラベル。
@@ -107,6 +122,9 @@ impl EditOp {
             EditOp::WarpV { dy, .. } => {
                 let max = dy.iter().map(|d| d.abs()).fold(0.0f32, f32::max);
                 format!("湾曲補正（最大 {:+.1}%）", max * 100.0)
+            }
+            EditOp::ShadowRemove { strength, .. } => {
+                format!("陰影除去 {:.0}%", strength * 100.0)
             }
         }
     }
@@ -176,15 +194,15 @@ impl EditOp {
             }
             EditOp::AlignShift { dy } => apply_align_shift(img, *dy),
             EditOp::WarpV { dy } => apply_warp_v(img, dy),
+            EditOp::ShadowRemove { base, polys, strength } => {
+                apply_shadow_remove(img, *base, polys, *strength);
+            }
         }
     }
 }
 
 /// 地色統一: 正規化座標の多角形（poly）内の画素を base へ strength だけ引き寄せる。
 /// 除外色（exclude のいずれかに各チャンネル差 PULL_EXCLUDE_TOL 以内）の画素は変化しない。
-///
-/// 効率のため、まず多角形をページ寸法にスケールしてバウンディングボックスを取り、
-/// 走査線ごとに辺との交差を数えて範囲内外を判定する（画素ごとの内外判定はしない）。
 fn apply_pull_to_base(
     img: &mut DynamicImage,
     base: [u8; 3],
@@ -192,11 +210,44 @@ fn apply_pull_to_base(
     strength: f32,
     exclude: &[[u8; 3]],
 ) {
-    if poly.len() < 3 || strength <= 0.0 {
+    if strength <= 0.0 {
         return;
     }
     let (w, h) = (img.width(), img.height());
     if w < 2 || h < 2 {
+        return;
+    }
+    // RGBA で一度に処理（他操作と同じく Rgba8 に正規化される）
+    let mut rgba = img.to_rgba8();
+    let stride = rgba.width() as usize * 4;
+    // DerefMut で生バッファ（Rgba8 は 1 画素 4 バイト連続）を直接触る
+    let raw: &mut [u8] = &mut *rgba;
+    let strength = strength.clamp(0.0, 1.0) as f32;
+    for_each_pixel_in_poly(poly, w, h, |x, y| {
+        let o = y as usize * stride + x as usize * 4;
+        let p = [raw[o], raw[o + 1], raw[o + 2]];
+        // 除外色に近い画素は引き寄せない（適用値を上げても変わらない）
+        if is_excluded(p, exclude) {
+            return;
+        }
+        raw[o] = pull_blend(p[0], base[0], strength);
+        raw[o + 1] = pull_blend(p[1], base[1], strength);
+        raw[o + 2] = pull_blend(p[2], base[2], strength);
+        // アルファは変化しない
+    });
+    *img = DynamicImage::ImageRgba8(rgba);
+}
+
+/// 正規化多角形（poly、各頂点 0..1）を画像寸法へスケールし、内部の各画素 (x, y) を f で処理する。
+/// 効率のため、まず多角形を画素座標へスケールしてバウンディングボックスを取り、
+/// 走査線ごとに辺との交差を数えて範囲内外を判定する（画素ごとの内外判定はしない）。
+fn for_each_pixel_in_poly(
+    poly: &[(f32, f32)],
+    w: u32,
+    h: u32,
+    mut f: impl FnMut(u32, u32),
+) {
+    if poly.len() < 3 || w < 2 || h < 2 {
         return;
     }
     // 正規化座標 → 画素座標（画像の端にクランプ）
@@ -227,12 +278,6 @@ fn apply_pull_to_base(
         return;
     }
 
-    // RGBA で一度に処理（他操作と同じく Rgba8 に正規化される）
-    let mut rgba = img.to_rgba8();
-    let stride = rgba.width() as usize * 4;
-    // DerefMut で生バッファ（Rgba8 は 1 画素 4 バイト連続）を直接触る
-    let raw: &mut [u8] = &mut *rgba;
-    let strength = strength.clamp(0.0, 1.0) as f32;
     let n = pts.len();
     // 走査線ごとに辺との交差 X を求め、交差ペアの間を「範囲内」としてマークする
     // （even-odd 規則。画素ごとの内外判定はしない）
@@ -259,28 +304,81 @@ fn apply_pull_to_base(
                 inside[k as usize] = true;
             }
         }
-        // 生バッファ直接アクセス（get_pixel/put_pixel の呼び出しと境界検査を避ける）
-        let row = y as usize * stride;
         for (k, &is_in) in inside.iter().enumerate() {
-            if !is_in {
-                continue;
+            if is_in {
+                f(x0 as u32 + k as u32, y as u32);
             }
-            let o = row + (x0 + k as i64) as usize * 4;
-            let p = [raw[o], raw[o + 1], raw[o + 2]];
-            // 除外色に近い画素は引き寄せない（適用値を上げても変わらない）
-            if is_excluded(p, exclude) {
-                continue;
-            }
-            raw[o] = pull_blend(p[0], base[0], strength);
-            raw[o + 1] = pull_blend(p[1], base[1], strength);
-            raw[o + 2] = pull_blend(p[2], base[2], strength);
-            // アルファは変化しない
         }
+    }
+}
+
+const RGBA_WHITE: image::Rgba<u8> = image::Rgba([255, 255, 255, 255]);
+
+/// 陰影除去: polys（正規化多角形の複数）内の「基準色 base に似ていて暗い」画素を、
+/// 影の濃さに応じた倍率（base の輝度 ÷ 画素の輝度、上限 SHADOW_MAX_GAIN）で明るくし、
+/// base と同じ明るさへ復元する（各チャンネルへ同じ倍率なので色あいは保持）。
+/// 補正量は基準色との類似度（各チャンネル差の大きさ、0..1）と strength で重み付けされ、
+/// 影の濃淡には自動追従する（深い影ほど大きく明るくなる）。
+/// 文字や図など base と大きく異なる色、極端に暗い画素（SHADOW_MIN_LUM_RATIO 未満）、
+/// base より明るい画素は変化しない。
+fn apply_shadow_remove(
+    img: &mut DynamicImage,
+    base: [u8; 3],
+    polys: &[Vec<(f32, f32)>],
+    strength: f32,
+) {
+    if strength <= 0.0 {
+        return;
+    }
+    let (w, h) = (img.width(), img.height());
+    if w < 2 || h < 2 {
+        return;
+    }
+    let base_lum = luminance(base[0] as f32, base[1] as f32, base[2] as f32);
+    if base_lum <= 1.0 {
+        // 基準色が黒に近い場合は「暗い = 影」とみなせないため補正しない
+        return;
+    }
+    let mut rgba = img.to_rgba8();
+    let stride = rgba.width() as usize * 4;
+    let raw: &mut [u8] = &mut *rgba;
+    let strength = strength.clamp(0.0, 1.0);
+    let (br, bg, bb) = (base[0] as f32, base[1] as f32, base[2] as f32);
+    for poly in polys {
+        for_each_pixel_in_poly(poly, w, h, |x, y| {
+            let o = y as usize * stride + x as usize * 4;
+            let (pr, pg, pb) = (raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32);
+            let lum = luminance(pr, pg, pb);
+            // 影は「基準色より暗い」こと。明るい画素と極端に暗い画素（文字など）は対象外
+            if lum >= base_lum || lum < base_lum * SHADOW_MIN_LUM_RATIO {
+                return;
+            }
+            // 基準色との類似度（0..1）。各チャンネル差の最大値が 0 なら 1、255 なら 0
+            let max_diff = (pr - br).abs().max((pg - bg).abs()).max((pb - bb).abs());
+            let sim = (1.0 - max_diff / 255.0).clamp(0.0, 1.0);
+            if sim <= 0.0 {
+                return;
+            }
+            let gain = (base_lum / lum).min(SHADOW_MAX_GAIN);
+            let w_eff = sim * strength;
+            raw[o] = blend_gain(pr, gain, w_eff);
+            raw[o + 1] = blend_gain(pg, gain, w_eff);
+            raw[o + 2] = blend_gain(pb, gain, w_eff);
+            // アルファは変化しない
+        });
     }
     *img = DynamicImage::ImageRgba8(rgba);
 }
 
-const RGBA_WHITE: image::Rgba<u8> = image::Rgba([255, 255, 255, 255]);
+/// Rec.601 輝度（0..255 相当）。
+fn luminance(r: f32, g: f32, b: f32) -> f32 {
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+/// 補正: p を gain 倍（重み w でブレンド）= p * (1 + (gain - 1) * w)。丸めて 0..255 にクランプ。
+fn blend_gain(p: f32, gain: f32, w: f32) -> u8 {
+    (p * (1.0 + (gain - 1.0) * w)).round().clamp(0.0, 255.0) as u8
+}
 
 /// 画素が除外色（いずれかに各チャンネル差 PULL_EXCLUDE_TOL 以内）かどうか。
 fn is_excluded(pixel: [u8; 3], exclude: &[[u8; 3]]) -> bool {
@@ -739,6 +837,134 @@ mod tests {
         // 200 は白へほぼ収束
         let v = rgb.get_pixel(3, 0)[0];
         assert!(v > 240, "3 回適用で白に寄っている: {v}");
+    }
+
+    #[test]
+    fn shadow_remove_brightens_shadowed_paper() {
+        // 10x10 をグレー 100 で塗り、下半分（y 0.5〜1.0）を基準色 200 の明るさまで復元する。
+        // グレー 100: sim = 1 - 100/255 = 0.60784、gain = 2.0 → 100 * (1 + 1*0.60784) = 160.78 → 161
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_pixel(10, 10, Rgb([100, 100, 100])));
+        let poly = vec![(0.0f32, 0.5), (1.0, 0.5), (1.0, 1.0), (0.0, 1.0)];
+        EditOp::ShadowRemove {
+            base: [200, 200, 200],
+            polys: vec![poly],
+            strength: 1.0,
+        }
+        .apply(&mut img);
+        let rgb = img.to_rgb8();
+        // 範囲内（下半分）: 明るさが復元される
+        assert_eq!(rgb.get_pixel(0, 5), &Rgb([161, 161, 161]));
+        assert_eq!(rgb.get_pixel(9, 9), &Rgb([161, 161, 161]));
+        // 範囲外（上半分）: 変化しない
+        assert_eq!(rgb.get_pixel(0, 0), &Rgb([100, 100, 100]));
+        assert_eq!(rgb.get_pixel(9, 4), &Rgb([100, 100, 100]));
+    }
+
+    #[test]
+    fn shadow_remove_ignores_dark_content_and_bright() {
+        // 極端に暗い画素（文字）と基準色より明るい画素は変化しない。中間の影だけ復元される
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_fn(8, 8, |x, _| {
+            let v = if x < 3 { 30 } else if x < 6 { 130 } else { 230 };
+            Rgb([v, v, v])
+        }));
+        let poly = vec![(0.0f32, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        EditOp::ShadowRemove {
+            base: [200, 200, 200],
+            polys: vec![poly],
+            strength: 1.0,
+        }
+        .apply(&mut img);
+        let rgb = img.to_rgb8();
+        // 30（基準輝度の 15% < SHADOW_MIN_LUM_RATIO）: 文字として対象外
+        assert_eq!(rgb.get_pixel(0, 0), &Rgb([30, 30, 30]));
+        // 130（影）: sim = 1 - 70/255 = 0.72549、gain = 200/130 → 130 * (1 + 0.53846*0.72549) = 180.79 → 181
+        assert_eq!(rgb.get_pixel(4, 0), &Rgb([181, 181, 181]));
+        // 230（基準色より明るい）: 対象外
+        assert_eq!(rgb.get_pixel(7, 0), &Rgb([230, 230, 230]));
+    }
+
+    #[test]
+    fn shadow_remove_is_proportional_to_shadow_depth() {
+        // 影が深い（暗い）ほど補正後も明るく戻る。どちらも基準色を超えない
+        let mk = |v| {
+            let mut img = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([v, v, v])));
+            let poly = vec![(0.0f32, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+            EditOp::ShadowRemove {
+                base: [200, 200, 200],
+                polys: vec![poly],
+                strength: 1.0,
+            }
+            .apply(&mut img);
+            img.to_rgb8().get_pixel(1, 1)[0]
+        };
+        // 浅い影 150 → 150 * (1 + (200/150-1) * (1-50/255)) = 190.19 → 190
+        assert_eq!(mk(150), 190);
+        // 深い影 100 → 161（shallow より大きく、基準色 200 未満）
+        assert_eq!(mk(100), 161);
+    }
+
+    #[test]
+    fn shadow_remove_strength_scales_correction() {
+        // 補正率 50% なら 1 回の適用で半分だけ復元する
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([100, 100, 100])));
+        let poly = vec![(0.0f32, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+        EditOp::ShadowRemove {
+            base: [200, 200, 200],
+            polys: vec![poly],
+            strength: 0.5,
+        }
+        .apply(&mut img);
+        // sim = 0.60784、w = 0.30392 → 100 * (1 + 1*0.30392) = 130.39 → 130
+        assert_eq!(img.to_rgb8().get_pixel(1, 1), &Rgb([130, 130, 130]));
+    }
+
+    #[test]
+    fn shadow_remove_multiple_polys_only_inside() {
+        // 2 つの離れた範囲だけが補正され、範囲外・隙間は変化しない
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_pixel(10, 10, Rgb([100, 100, 100])));
+        let polys = vec![
+            vec![(0.0f32, 0.0), (0.3, 0.0), (0.3, 0.3), (0.0, 0.3)],
+            vec![(0.7f32, 0.7), (1.0, 0.7), (1.0, 1.0), (0.7, 1.0)],
+        ];
+        EditOp::ShadowRemove {
+            base: [200, 200, 200],
+            polys,
+            strength: 1.0,
+        }
+        .apply(&mut img);
+        let rgb = img.to_rgb8();
+        assert_eq!(rgb.get_pixel(0, 0), &Rgb([161, 161, 161]));
+        assert_eq!(rgb.get_pixel(8, 8), &Rgb([161, 161, 161]));
+        // 範囲外（中央・左右の隙間）は変化しない
+        assert_eq!(rgb.get_pixel(5, 5), &Rgb([100, 100, 100]));
+        assert_eq!(rgb.get_pixel(5, 0), &Rgb([100, 100, 100]));
+        assert_eq!(rgb.get_pixel(0, 9), &Rgb([100, 100, 100]));
+    }
+
+    #[test]
+    fn shadow_remove_serde_roundtrip_and_label() {
+        let op = EditOp::ShadowRemove {
+            base: [200, 220, 180],
+            polys: vec![vec![(0.25f32, 0.1), (0.8, 0.1), (0.8, 0.7), (0.25, 0.7)]],
+            strength: 0.8,
+        };
+        let json = serde_json::to_string(&op).unwrap();
+        let back: EditOp = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, op);
+        assert!(op.label().contains("陰影除去 80%"));
+    }
+
+    #[test]
+    fn shadow_remove_few_points_is_noop() {
+        // 3 頂点未満の範囲は無視される
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_pixel(4, 4, Rgb([100, 100, 100])));
+        EditOp::ShadowRemove {
+            base: [200, 200, 200],
+            polys: vec![vec![(0.0, 0.0), (1.0, 1.0)]],
+            strength: 1.0,
+        }
+        .apply(&mut img);
+        assert_eq!(img.to_rgb8().get_pixel(0, 0), &Rgb([100, 100, 100]));
     }
 
     #[test]
