@@ -447,6 +447,13 @@ enum WatermarkToolMode {
     Sample,
 }
 
+/// リサイズの数値直接入力の対象（幅/高さ）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResizeAxis {
+    Width,
+    Height,
+}
+
 /// パラメータの増減指示
 #[derive(Clone, Copy)]
 enum ParamNudge {
@@ -455,8 +462,6 @@ enum ParamNudge {
     LevelWhite(i8),
     Denoise(i8),
     SpotRadius(i32),
-    ResizeW(i32),
-    ResizeH(i32),
     /// ページ挿入: 幅・高さの個別指定
     InsertW(i32),
     InsertH(i32),
@@ -560,6 +565,8 @@ struct SpreadWindow {
     /// ページ分割: 右半分を先頭にするか（false = 左→右・既定、true = 右→左・右綴じ本向け）
     split_right_first: bool,
     params: ParamState,
+    /// リサイズの数値直接入力（編集中の軸と入力テキスト。None = 入力中でない）
+    resize_edit: Option<(ResizeAxis, String)>,
     /// トリミングのドラッグ中
     drag: Option<DragState>,
     /// トリミング: 現在の青枠（画像全体から縮小していく）
@@ -813,6 +820,7 @@ impl SpreadWindow {
             split_sel: None,
             split_right_first: false,
             params: ParamState::default(),
+            resize_edit: None,
             drag: None,
             crop: None,
             crop_adjust: None,
@@ -1413,6 +1421,7 @@ impl SpreadWindow {
 
     fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
+        self.resize_edit = None;
         self.drag = None;
         self.freehand = None;
         // 領域の選択・ドラッグ・右クリックメニューはツール切替で解除
@@ -1480,12 +1489,6 @@ impl SpreadWindow {
             ParamNudge::SpotRadius(d) => {
                 self.params.spot_radius =
                     (self.params.spot_radius as i32 + d).clamp(1, 100) as u32;
-            }
-            ParamNudge::ResizeW(d) => {
-                self.params.resize_w = (self.params.resize_w as i32 + d).clamp(1, 20000) as u32;
-            }
-            ParamNudge::ResizeH(d) => {
-                self.params.resize_h = (self.params.resize_h as i32 + d).clamp(1, 20000) as u32;
             }
             ParamNudge::InsertW(d) => {
                 self.insert_w = (self.insert_w as i32 + d).clamp(1, 20000) as u32;
@@ -5126,11 +5129,65 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         cx.notify();
     }
 
+    /// リサイズの数値直接入力（幅/高さ）のキー処理。
+    /// 数字のみ受け付け、Enter で確定（1..=20000 にクランプ）・Esc でキャンセル。
+    /// 編集中は他のキーバインドへ伝播しない（パス入力と同じ流儀）。
+    fn handle_resize_edit_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        cx.stop_propagation();
+        let Some((axis, text)) = &mut self.resize_edit else { return };
+        // 上限 20000 は 5 桁（nudge_param のクランプと同一）
+        const DIGIT_LIMIT: usize = 5;
+        match key {
+            "escape" => self.resize_edit = None,
+            "enter" => {
+                let value = text.trim().parse::<u32>().unwrap_or(1).clamp(1, 20000);
+                let axis = *axis;
+                self.resize_edit = None;
+                match axis {
+                    ResizeAxis::Width => self.params.resize_w = value,
+                    ResizeAxis::Height => self.params.resize_h = value,
+                }
+            }
+            "backspace" => {
+                text.pop();
+            }
+            _ if ev.keystroke.modifiers.control && key == "v" => {
+                // 貼り付け（数字以外は無視）
+                if let Some(item) = cx.read_from_clipboard()
+                    && let Some(clip) = item.text()
+                {
+                    for c in clip.chars() {
+                        if c.is_ascii_digit() && text.chars().count() < DIGIT_LIMIT {
+                            text.push(c);
+                        }
+                    }
+                }
+            }
+            _ if ev.keystroke.modifiers.control || ev.keystroke.modifiers.alt => {}
+            _ => {
+                if key.chars().count() == 1
+                    && key.chars().all(|c| c.is_ascii_digit())
+                    && text.chars().count() < DIGIT_LIMIT
+                {
+                    text.push_str(key);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// いずれかのテキスト入力中（開くダイアログのパス / リサイズの数値）は
+    /// キーバインドを無効化する（入力が優先）
+    fn text_input_active(&self) -> bool {
+        self.path_input_active || self.resize_edit.is_some()
+    }
+
     // ---- アクションハンドラ ----
     // パス入力中はキーバインドを無効化する（入力が優先）
 
     fn next_page(&mut self, _: &NextPage, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active || self.is_processing() {
+        if self.text_input_active() || self.is_processing() {
             return;
         }
         self.next();
@@ -5138,7 +5195,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     }
 
     fn prev_page(&mut self, _: &PrevPage, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active || self.is_processing() {
+        if self.text_input_active() || self.is_processing() {
             return;
         }
         self.prev();
@@ -5147,7 +5204,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
 
     /// V キー: 表示レイアウトを 3 状態で循環する（見開き → 全単独 → 表紙のみ単独 → …）。
     fn toggle_view(&mut self, _: &ToggleView, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active || self.is_processing() {
+        if self.text_input_active() || self.is_processing() {
             return;
         }
         let next = match self.mode {
@@ -5159,7 +5216,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     }
 
     fn toggle_single_page(&mut self, _: &ToggleSingle, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active || self.is_processing() {
+        if self.text_input_active() || self.is_processing() {
             return;
         }
         self.toggle_single_selected();
@@ -5167,7 +5224,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     }
 
     fn toggle_fit_mode(&mut self, _: &ToggleFitMode, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active || self.is_processing() {
+        if self.text_input_active() || self.is_processing() {
             return;
         }
         self.fit_mode = match self.fit_mode {
@@ -5190,7 +5247,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     }
 
     fn rotate_right(&mut self, _: &RotateRight, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active || self.is_processing() {
+        if self.text_input_active() || self.is_processing() {
             return;
         }
         self.apply_scoped(EditOp::Rotate { quarter_turns: 1 });
@@ -5198,7 +5255,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     }
 
     fn rotate_left(&mut self, _: &RotateLeft, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active || self.is_processing() {
+        if self.text_input_active() || self.is_processing() {
             return;
         }
         self.apply_scoped(EditOp::Rotate { quarter_turns: -1 });
@@ -5241,7 +5298,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     }
 
     fn undo_page(&mut self, _: &UndoPage, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active || self.is_processing() {
+        if self.text_input_active() || self.is_processing() {
             return;
         }
         self.undo_visible();
@@ -5249,7 +5306,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     }
 
     fn redo_page(&mut self, _: &RedoPage, _: &mut Window, cx: &mut Context<Self>) {
-        if self.path_input_active || self.is_processing() {
+        if self.text_input_active() || self.is_processing() {
             return;
         }
         self.redo_visible();
@@ -5775,7 +5832,9 @@ impl Render for SpreadWindow {
                 if this.is_processing() {
                     return;
                 }
-                if this.path_input_active || this.open_panel {
+                if this.resize_edit.is_some() {
+                    this.handle_resize_edit_key(ev, cx);
+                } else if this.path_input_active || this.open_panel {
                     this.handle_path_key(ev, cx);
                 } else if ev.keystroke.key.as_str() == "escape" {
                     // Esc は手前から: 領域メニュー → コンテキストメニュー → メニュー → ヘルプ → 書き出し
@@ -7595,6 +7654,32 @@ fn param_value(text: String) -> impl IntoElement {
         .child(text)
 }
 
+/// 数値直接入力フィールド（リサイズの幅/高さ）。クリックで編集を開始し、
+/// 編集中は枠をアクセント色で強調する（以後のキー入力は handle_resize_edit_key が処理）。
+fn resize_field(
+    id: &'static str,
+    text: String,
+    editing: bool,
+    cx: &mut Context<SpreadWindow>,
+    handler: impl Fn(&mut SpreadWindow, &ClickEvent, &mut Window, &mut Context<SpreadWindow>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .w(px(72.0))
+        .h(px(22.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(if editing { ACCENT } else { 0x3a4252 }))
+        .bg(rgb(BG_CANVAS))
+        .text_xs()
+        .text_color(rgb(FG))
+        .on_click(cx.listener(handler))
+        .child(text)
+}
+
 /// バイト数を人が読みやすい表記（KB / MB）へ。1 KB = 1000 B。
 fn format_size(bytes: usize) -> String {
     if bytes >= 1_000_000 {
@@ -8116,20 +8201,48 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
             );
         }
         Tool::Resize => {
+            // 幅・高さは数値の直接入力（クリックで編集開始 → 数字入力 → Enter で確定 /
+            // Esc でキャンセル。編集中はフィールド枠をアクセント色で強調、値は入力テキスト表示）
+            let editing_w = matches!(&this.resize_edit, Some((ResizeAxis::Width, _)));
+            let editing_h = matches!(&this.resize_edit, Some((ResizeAxis::Height, _)));
+            let w_text = match &this.resize_edit {
+                Some((ResizeAxis::Width, t)) => t.clone(),
+                _ => this.params.resize_w.to_string(),
+            };
+            let h_text = match &this.resize_edit {
+                Some((ResizeAxis::Height, t)) => t.clone(),
+                _ => this.params.resize_h.to_string(),
+            };
             row = row
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("幅"))
-                .child(stepper("rz-w-m100", "−100", ParamNudge::ResizeW(-100), cx))
-                .child(stepper("rz-w-m10", "−10", ParamNudge::ResizeW(-10), cx))
-                .child(param_value(format!("{}", this.params.resize_w)))
-                .child(stepper("rz-w-p10", "+10", ParamNudge::ResizeW(10), cx))
-                .child(stepper("rz-w-p100", "+100", ParamNudge::ResizeW(100), cx))
-                .child(div().w(px(12.0)))
+                .child(resize_field(
+                    "rz-w",
+                    w_text,
+                    editing_w,
+                    cx,
+                    move |this, _ev, _w, cx| {
+                        if !matches!(&this.resize_edit, Some((ResizeAxis::Width, _))) {
+                            this.resize_edit =
+                                Some((ResizeAxis::Width, this.params.resize_w.to_string()));
+                        }
+                        cx.notify();
+                    },
+                ))
+                .child(div().w(px(10.0)))
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("高さ"))
-                .child(stepper("rz-h-m100", "−100", ParamNudge::ResizeH(-100), cx))
-                .child(stepper("rz-h-m10", "−10", ParamNudge::ResizeH(-10), cx))
-                .child(param_value(format!("{}", this.params.resize_h)))
-                .child(stepper("rz-h-p10", "+10", ParamNudge::ResizeH(10), cx))
-                .child(stepper("rz-h-p100", "+100", ParamNudge::ResizeH(100), cx))
+                .child(resize_field(
+                    "rz-h",
+                    h_text,
+                    editing_h,
+                    cx,
+                    move |this, _ev, _w, cx| {
+                        if !matches!(&this.resize_edit, Some((ResizeAxis::Height, _))) {
+                            this.resize_edit =
+                                Some((ResizeAxis::Height, this.params.resize_h.to_string()));
+                        }
+                        cx.notify();
+                    },
+                ))
                 .child(div().w(px(8.0)))
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("px"))
                 .child(div().w(px(12.0)))
