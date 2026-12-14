@@ -7240,6 +7240,8 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
     for i in 0..count {
         let Some(id) = this.page_at(i) else { continue };
         let current = current_slot.contains(&i);
+        // 現在の表示寸法（履歴適用後）。一覧のサムネイルと寸法表示の両方で使う
+        let (pw, ph) = this.page_render_dims(id);
         let checked = this.checked.get(i).copied().unwrap_or(false);
         // 凍結（ロック）中は背景を琥珀色にし、ラベルに鍵マークを付ける
         let frozen = this.is_frozen(i);
@@ -7260,8 +7262,7 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
             .bg(rgb(0x00000033))
             .overflow_hidden();
         if let Some(thumb) = this.page_thumb(id) {
-            let (iw, ih) = this.page_render_dims(id);
-            let (tw, th) = fit_dims(iw, ih, THUMB_BOX_W, THUMB_BOX_H);
+            let (tw, th) = fit_dims(pw, ph, THUMB_BOX_W, THUMB_BOX_H);
             thumb_box = thumb_box
                 .child(img(thumb).w(px(tw)).h(px(th)).object_fit(ObjectFit::Fill));
         }
@@ -7334,7 +7335,20 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                     }),
             )
             .child(thumb_box)
-            .child(div().text_xs().text_color(rgb(FG)).child(label));
+            // ページ番号 + 縦横寸法（表示寸法の W×H）
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .child(div().text_xs().text_color(rgb(FG)).child(label))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(FG_DIM))
+                            .child(format!("{pw}×{ph}")),
+                    ),
+            );
         list = list.child(row);
     }
 
