@@ -11,8 +11,9 @@
 //!   ページ間ばらつきが小さい（< [`MASK_SPREAD_THRESHOLD`]）」画素を透かしとする。
 //!   1 枚だけの切り出しは「紙地（明るい側 95 パーセンタイル）から暗い画素」を仮マスクにする
 //!   （内容の文字も暗いので誤って含む。サンプル追加で解消）。
-//! - **除去（インペイント）** マスク内のみを、マスク外の周囲画素から 5×5 中央値の
-//!   オニオンピール拡散（外側から 1px ずつ縮めながら置換）で埋める。マスク外は一切触らない。
+//! - **除去（インペイント）** マスク内のみを、マスク外の周囲画素から Telea の
+//!   Fast Marching Method で埋める（境界から距離順に確定させ、確定済み画素を
+//!   等輝度線方向・距離・レベルセット距離で重み付き平均して伝播）。マスク外は一切触らない。
 //! - **透かし不在ページのスキップ** マスク画素の紙地からの平均偏差が小さいページは
 //!   no-op（適用時に判定）。
 
@@ -295,8 +296,8 @@ pub fn mask_preview(template: &WatermarkTemplate) -> RgbImage {
 /// `EditOp::WatermarkRemove::apply` の本体。
 ///
 /// α グリッドをページ矩形へバイリニア拡大 → マスク画素の紙地からの平均偏差が
-/// [`PRESENT_DEV`] 未満なら no-op（透かしが写っていないページ）→ オニオンピール拡散で
-/// マスク内を埋める（埋め替え時に strength で元画像とブレンド）→ マスク外は不変。
+/// [`PRESENT_DEV`] 未満なら no-op（透かしが写っていないページ）→ FMM インペイントで
+/// マスク内を周囲から埋める（埋め替え時に strength で元画像とブレンド）→ マスク外は不変。
 pub fn apply_watermark_remove(
     img: &mut DynamicImage,
     x: f32,
@@ -334,7 +335,7 @@ pub fn apply_watermark_remove(
     }
 
     let mut rgba = img.to_rgba8();
-    let mut mask = build_rect_mask(alpha, grid_w, grid_h, rw, rh);
+    let mask = build_rect_mask(alpha, grid_w, grid_h, rw, rh);
     if mask.iter().all(|&v| v == 0) {
         return;
     }
@@ -357,7 +358,7 @@ pub fn apply_watermark_remove(
         return;
     }
 
-    onion_peel_inpaint(&mut rgba, &mut mask, rx0, ry0, rw, rh, strength);
+    inpaint_fmm(&mut rgba, &mask, rx0, ry0, rw, rh, strength);
     *img = DynamicImage::ImageRgba8(rgba);
 }
 
@@ -419,112 +420,293 @@ fn rect_paper_luminance(rgba: &image::RgbaImage, rx0: u32, ry0: u32, rw: u32, rh
     255
 }
 
-/// マスク画素（矩形座標 (x, y)）が「既知」か: 矩形外は既知、矩形内は mask == 0 が既知。
-fn cell_known(mask: &[u8], rw: u32, rh: u32, x: i64, y: i64) -> bool {
-    if x < 0 || y < 0 || x >= rw as i64 || y >= rh as i64 {
-        return true;
+/// Telea の Fast Marching Method（FMM）によるインペイント。
+///
+/// マスク内の画素を「境界からの距離が小さい順」に確定させながら、
+/// 確定済みの周囲画素の重み付き平均で値を埋める。重みは
+/// 等輝度線（アイソフォート）方向の寄与 × 距離減衰 × レベルセット距離で、
+/// グラデーションや文字の輪郭を周囲の情報から自然に引き継ぐ。
+/// マスク外の画素は一切触らない（窓は確定済み画素のみを参照する）。
+const FMM_RADIUS: i32 = 3; // 重み付き平均の窓半径（(2r+1)×(2r+1) = 7×7）
+
+/// マスク状態（パッド付き作業バッファ用）。
+const FMM_KNOWN: u8 = 0; // 確定済み（もともと既知、または埋め済み）
+const FMM_BAND: u8 = 1; // 境界（ヒープ上の候補）
+const FMM_INSIDE: u8 = 2; // 未確定（マスク内）
+
+/// FMM ヒープ用エントリ（距離の小さい順に取り出す）。
+struct BandEntry {
+    d: f32,
+    idx: usize,
+}
+
+impl PartialEq for BandEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.d.total_cmp(&other.d) == std::cmp::Ordering::Equal && self.idx == other.idx
     }
-    mask[y as usize * rw as usize + x as usize] == 0
+}
+impl Eq for BandEntry {}
+impl PartialOrd for BandEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for BandEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // BinaryHeap は最大優先なので、距離は反転して比較する（小さい距離が先に出る）
+        other
+            .d
+            .total_cmp(&self.d)
+            .then_with(|| other.idx.cmp(&self.idx))
+    }
 }
 
-fn has_known_neighbor(mask: &[u8], rw: u32, rh: u32, x: i64, y: i64) -> bool {
-    cell_known(mask, rw, rh, x + 1, y)
-        || cell_known(mask, rw, rh, x - 1, y)
-        || cell_known(mask, rw, rh, x, y + 1)
-        || cell_known(mask, rw, rh, x, y - 1)
-}
-
-/// オニオンピール拡散: マスク領域を外側から 1px ずつ縮めながら、
-/// 窓（5×5）内の「既知」画素の中央値で置換する。マスク外の画素は一切触らない。
-/// 置換時に strength で元の値とブレンドする（strength 1.0 で完全な修復値）。
-fn onion_peel_inpaint(
+/// FMM インペイント本体。矩形 (rx0, ry0, rw, rh) の mask == 1 の画素だけを
+/// パッド付きバッファで埋めて書き戻す。置換値は strength で元の値とブレンドする
+/// （strength 1.0 で完全な修復値、0 は無変化）。
+fn inpaint_fmm(
     rgba: &mut image::RgbaImage,
-    mask: &mut [u8],
+    mask: &[u8],
     rx0: u32,
     ry0: u32,
     rw: u32,
     rh: u32,
     strength: f32,
 ) {
-    let rw_u = rw as usize;
-    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
-    // 初期境界: 既知の 4 近傍を持つマスク画素
-    for y in 0..rh {
-        for x in 0..rw {
-            let i = y as usize * rw_u + x as usize;
-            if mask[i] == 1 && has_known_neighbor(mask, rw, rh, x as i64, y as i64) {
-                mask[i] = 2; // キュー済み
-                queue.push_back(i);
+    let (iw, ih) = (rgba.width() as i64, rgba.height() as i64);
+    let pad = FMM_RADIUS as usize;
+    let pw = rw as usize + pad * 2;
+    let ph = rh as usize + pad * 2;
+    // パッド付き作業バッファ（RGBA を 1 次元に展開。パッドは画像端でクランプして複製）
+    let mut buf = vec![0u8; pw * ph * 4];
+    for oy in 0..ph {
+        let iy = (ry0 as i64 + oy as i64 - pad as i64).clamp(0, ih - 1);
+        for ox in 0..pw {
+            let ix = (rx0 as i64 + ox as i64 - pad as i64).clamp(0, iw - 1);
+            let p = rgba.get_pixel(ix as u32, iy as u32);
+            let bi = (oy * pw + ox) * 4;
+            buf[bi..bi + 4].copy_from_slice(&p.0);
+        }
+    }
+    let mut flag = vec![FMM_KNOWN; pw * ph];
+    let mut dist = vec![0f32; pw * ph]; // 境界からの距離 T（既知画素は 0）
+    let mut heap = std::collections::BinaryHeap::<BandEntry>::new();
+    // マスク内（矩形の内側だけ）を未確定にする
+    for y in 0..rh as usize {
+        for x in 0..rw as usize {
+            if mask[y * rw as usize + x] == 1 {
+                flag[(y + pad) * pw + x + pad] = FMM_INSIDE;
             }
         }
     }
-    while let Some(i) = queue.pop_front() {
-        let x = (i % rw_u) as u32;
-        let y = (i / rw_u) as u32;
-        // 5×5 窓内の既知画素の中央値（RGB 独立）
-        let mut rs = [0u8; 25];
-        let mut gs = [0u8; 25];
-        let mut bs = [0u8; 25];
-        let mut n = 0usize;
-        for dy in -2i64..=2 {
-            for dx in -2i64..=2 {
-                let xx = x as i64 + dx;
-                let yy = y as i64 + dy;
-                // 画像の外は参照できない（既知扱いにはしない）
-                if xx < 0 || yy < 0 {
-                    continue;
-                }
-                let ix = rx0 as i64 + xx;
-                let iy = ry0 as i64 + yy;
-                if ix >= rgba.width() as i64 || iy >= rgba.height() as i64 {
-                    continue;
-                }
-                if !cell_known(mask, rw, rh, xx, yy) {
-                    continue;
-                }
-                let p = rgba.get_pixel(ix as u32, iy as u32);
-                rs[n] = p[0];
-                gs[n] = p[1];
-                bs[n] = p[2];
-                n += 1;
+    // 境界 = 未確定で既知の 4 近傍を持つ画素（距離 0 でヒープへ・値を今計算する）
+    for y in 0..rh as usize {
+        for x in 0..rw as usize {
+            let i = (y + pad) * pw + x + pad;
+            if flag[i] == FMM_INSIDE && has_known_neighbor(&flag, pw, ph, x + pad, y + pad) {
+                flag[i] = FMM_BAND;
+                fill_fmm_pixel(&mut buf, &flag, &dist, pw, ph, x + pad, y + pad, 0.0, strength);
+                heap.push(BandEntry { d: 0.0, idx: i });
             }
         }
-        if n == 0 {
-            continue; // 既知画素が 1 つも無い（孤立）→ そのまま残す
+    }
+    // 距離の小さい順に確定し、4 近傍の未確定画素は距離と値を計算して境界へ加える
+    while let Some(entry) = heap.pop() {
+        if flag[entry.idx] != FMM_BAND {
+            continue; // 重複エントリ（FMM では事実上発生しないが安全のため）
         }
-        rs[..n].sort_unstable();
-        gs[..n].sort_unstable();
-        bs[..n].sort_unstable();
-        let med_r = rs[n / 2];
-        let med_g = gs[n / 2];
-        let med_b = bs[n / 2];
-        // 元の値（まだマスクのまま・未書き込み）と strength でブレンドする
-        let p = rgba.get_pixel(rx0 + x, ry0 + y);
-        let blend = |orig: u8, med: u8| {
-            (orig as f32 * (1.0 - strength) + med as f32 * strength)
-                .round()
-                .clamp(0.0, 255.0) as u8
-        };
-        rgba.put_pixel(
-            rx0 + x,
-            ry0 + y,
-            image::Rgba([blend(p[0], med_r), blend(p[1], med_g), blend(p[2], med_b), p[3]]),
-        );
-        mask[i] = 0;
-        // 4 近傍のマスク画素を境界へ追加（今埋めた画素が「既知」になった）
+        flag[entry.idx] = FMM_KNOWN;
+        let x = entry.idx % pw;
+        let y = entry.idx / pw;
         for (dx, dy) in [(1i32, 0), (-1, 0), (0, 1), (0, -1)] {
             let nx = x as i64 + dx as i64;
             let ny = y as i64 + dy as i64;
-            if nx < 0 || ny < 0 || nx >= rw as i64 || ny >= rh as i64 {
+            if nx < 0 || ny < 0 || nx >= pw as i64 || ny >= ph as i64 {
                 continue;
             }
-            let ni = ny as usize * rw_u + nx as usize;
-            if mask[ni] == 1 && has_known_neighbor(mask, rw, rh, nx, ny) {
-                mask[ni] = 2;
-                queue.push_back(ni);
+            let ni = ny as usize * pw + nx as usize;
+            if flag[ni] != FMM_INSIDE {
+                continue;
+            }
+            let t = fmm_distance(&flag, &dist, pw, ph, nx as usize, ny as usize);
+            dist[ni] = t;
+            flag[ni] = FMM_BAND;
+            fill_fmm_pixel(&mut buf, &flag, &dist, pw, ph, nx as usize, ny as usize, t, strength);
+            heap.push(BandEntry { d: t, idx: ni });
+        }
+    }
+    // マスク内だけ元画像へ書き戻す（マスク外は一切触らない）
+    for y in 0..rh as usize {
+        for x in 0..rw as usize {
+            if mask[y * rw as usize + x] == 1 {
+                let si = (y + pad) * pw + x + pad;
+                let bi = si * 4;
+                rgba.put_pixel(
+                    rx0 + x as u32,
+                    ry0 + y as u32,
+                    image::Rgba([buf[bi], buf[bi + 1], buf[bi + 2], buf[bi + 3]]),
+                );
             }
         }
     }
+}
+
+/// 画素 (x, y)（パッド付き座標）が確定済みの 4 近傍を持つか。
+fn has_known_neighbor(flag: &[u8], pw: usize, ph: usize, x: usize, y: usize) -> bool {
+    (x > 0 && flag[y * pw + x - 1] == FMM_KNOWN)
+        || (x + 1 < pw && flag[y * pw + x + 1] == FMM_KNOWN)
+        || (y > 0 && flag[(y - 1) * pw + x] == FMM_KNOWN)
+        || (y + 1 < ph && flag[(y + 1) * pw + x] == FMM_KNOWN)
+}
+
+/// FMM の距離更新（1 次精度・上流差分）。未確定（INSIDE）以外の近傍の距離を使う。
+/// 両軸に確定値があれば二次方程式 (T - t1)² + (T - t2)² = 1 の解、片側だけなら +1。
+fn fmm_distance(flag: &[u8], dist: &[f32], pw: usize, ph: usize, x: usize, y: usize) -> f32 {
+    let t_of = |nx: i64, ny: i64| -> f32 {
+        if nx >= 0
+            && ny >= 0
+            && (nx as usize) < pw
+            && (ny as usize) < ph
+            && flag[ny as usize * pw + nx as usize] != FMM_INSIDE
+        {
+            dist[ny as usize * pw + nx as usize]
+        } else {
+            f32::INFINITY
+        }
+    };
+    let t1 = t_of(x as i64 - 1, y as i64).min(t_of(x as i64 + 1, y as i64));
+    let t2 = t_of(x as i64, y as i64 - 1).min(t_of(x as i64, y as i64 + 1));
+    if t1.is_finite() && t2.is_finite() {
+        let d = t1 - t2;
+        let t = if d * d <= 2.0 {
+            (t1 + t2 + (2.0 - d * d).sqrt()) * 0.5
+        } else {
+            t1.min(t2) + 1.0
+        };
+        t.max(t1).max(t2)
+    } else if t1.is_finite() {
+        t1 + 1.0
+    } else if t2.is_finite() {
+        t2 + 1.0
+    } else {
+        1.0 // 孤立（実質起きない）
+    }
+}
+
+/// 画素 (x, y) の値を確定済み（KNOWN）の周囲画素の重み付き平均で計算する。
+/// 重み = 等輝度線方向の寄与（アイソフォートに沿うほど大）× 距離減衰 × レベルセット距離。
+/// 周囲に確定画素が無い（孤立）場合は元のまま残す。
+fn fill_fmm_pixel(
+    buf: &mut [u8],
+    flag: &[u8],
+    dist: &[f32],
+    pw: usize,
+    ph: usize,
+    x: usize,
+    y: usize,
+    t: f32,
+    strength: f32,
+) {
+    let bi = (y * pw + x) * 4;
+    let (orig_r, orig_g, orig_b) = (buf[bi] as f64, buf[bi + 1] as f64, buf[bi + 2] as f64);
+    // 等輝度線方向: 確定画素への平面フィットで求めた勾配の法線（単位ベクトル）
+    let (gx, gy) = fmm_gradient(buf, flag, pw, ph, x, y);
+    let nlen = (gx * gx + gy * gy).sqrt();
+    let has_dir = nlen > 1e-9;
+    let (nx_u, ny_u) = if has_dir { (-gy / nlen, gx / nlen) } else { (0.0, 0.0) };
+    let mut wsum = 0f64;
+    let mut sum = [0f64; 3];
+    for dy in -FMM_RADIUS..=FMM_RADIUS {
+        let ny = y as i64 + dy as i64;
+        if ny < 0 || ny >= ph as i64 {
+            continue;
+        }
+        for dx in -FMM_RADIUS..=FMM_RADIUS {
+            let nxx = x as i64 + dx as i64;
+            if nxx < 0 || nxx >= pw as i64 {
+                continue;
+            }
+            let nj = ny as usize * pw + nxx as usize;
+            if flag[nj] != FMM_KNOWN {
+                continue;
+            }
+            let (sx, sy) = (dx as f64, dy as f64);
+            let d2 = sx * sx + sy * sy;
+            if d2 == 0.0 {
+                continue; // 自分自身は除外（埋め直しはしない）
+            }
+            let dir = if has_dir {
+                (sx * nx_u + sy * ny_u).abs() / d2.sqrt() // |s・N| / (|s||N|)
+            } else {
+                1.0 // 平坦（勾配なし）なら方向の好みなし
+            };
+            let dst = 1.0 / d2;
+            let lev = 1.0 / (1.0 + (t - dist[nj]).abs() as f64);
+            let w = dir * dst * lev;
+            let nb = nj * 4;
+            wsum += w;
+            sum[0] += buf[nb] as f64 * w;
+            sum[1] += buf[nb + 1] as f64 * w;
+            sum[2] += buf[nb + 2] as f64 * w;
+        }
+    }
+    if wsum > 0.0 {
+        let mix = |orig: f64, v: f64| {
+            ((v / wsum) * strength as f64 + orig * (1.0 - strength as f64))
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        buf[bi] = mix(orig_r, sum[0]);
+        buf[bi + 1] = mix(orig_g, sum[1]);
+        buf[bi + 2] = mix(orig_b, sum[2]);
+    }
+    // wsum == 0（周囲に確定画素なし・孤立）→ 元のまま残す
+}
+
+/// 窓内の確定画素（KNOWN）へ平面 I ≈ a + gx·u + gy·v を最小二乗フィットして勾配を返す。
+fn fmm_gradient(buf: &[u8], flag: &[u8], pw: usize, ph: usize, x: usize, y: usize) -> (f64, f64) {
+    let mut suu = 0f64;
+    let mut svv = 0f64;
+    let mut suv = 0f64;
+    let mut sui = 0f64;
+    let mut svi = 0f64;
+    let mut n = 0usize;
+    for dy in -FMM_RADIUS..=FMM_RADIUS {
+        let ny = y as i64 + dy as i64;
+        if ny < 0 || ny >= ph as i64 {
+            continue;
+        }
+        for dx in -FMM_RADIUS..=FMM_RADIUS {
+            let nxx = x as i64 + dx as i64;
+            if nxx < 0 || nxx >= pw as i64 {
+                continue;
+            }
+            let nj = ny as usize * pw + nxx as usize;
+            if flag[nj] != FMM_KNOWN {
+                continue;
+            }
+            let nb = nj * 4;
+            let lum =
+                buf[nb] as f64 * 0.299 + buf[nb + 1] as f64 * 0.587 + buf[nb + 2] as f64 * 0.114;
+            let (u, v) = (dx as f64, dy as f64);
+            suu += u * u;
+            svv += v * v;
+            suv += u * v;
+            sui += u * lum;
+            svi += v * lum;
+            n += 1;
+        }
+    }
+    if n < 3 {
+        return (0.0, 0.0); // 3 点以上ないと平面が定まらない
+    }
+    let det = suu * svv - suv * suv;
+    if det.abs() < 1e-12 {
+        return (0.0, 0.0); // 画素が一直線上などで退化
+    }
+    let gx = (sui * svv - svi * suv) / det;
+    let gy = (svi * suu - sui * suv) / det;
+    (gx, gy)
 }
 
 #[cfg(test)]
@@ -768,6 +950,80 @@ mod tests {
         let before = absent.clone();
         EditOpWrapper::new(t).apply(&mut absent);
         assert_eq!(absent.to_rgba8(), before.to_rgba8(), "透かし不在ページは no-op");
+    }
+
+    /// 矩形全域をマスクするテンプレート（apply 系テスト用）。
+    fn solid_template(x: f32, y: f32, w: f32, h: f32, grid_w: u32, grid_h: u32) -> WatermarkTemplate {
+        WatermarkTemplate {
+            x,
+            y,
+            w,
+            h,
+            grid_w,
+            grid_h,
+            alpha: vec![255; (grid_w * grid_h) as usize],
+            masked: (grid_w * grid_h) as usize,
+        }
+    }
+
+    #[test]
+    fn apply_fmm_reconstructs_flat_paper_exactly() {
+        // 均一な紙地に透かし帯を重ねたページ: マスク全域が紙地と完全に一致する
+        let mut page = DynamicImage::ImageRgb8(RgbImage::from_pixel(400, 600, Rgb([232, 232, 232])));
+        composite_watermark(&mut page, (0.1, 0.45, 0.8, 0.1), [95, 95, 95]);
+        let t = solid_template(0.1, 0.45, 0.8, 0.1, 32, 8);
+        let mut after = page;
+        EditOpWrapper::new(t).apply(&mut after);
+        let after = after.to_rgba8();
+        let (x0, x1) = ((0.1 * 400.0) as u32, (0.9 * 400.0) as u32);
+        let (y0, y1) = ((0.45 * 600.0) as u32, (0.55 * 600.0) as u32);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = after.get_pixel(x, y);
+                assert_eq!(
+                    [p[0], p[1], p[2]],
+                    [232, 232, 232],
+                    "マスク内 ({x},{y}) が紙地に一致する"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn apply_fmm_preserves_horizontal_gradient() {
+        // 横方向だけ変化するグラデーション（列ごとに一定）上の透かし帯を除去すると、
+        // 帯の各列が上下の既知列と同じ値に復元される（縦方向に引き伸ばしてしまわない）
+        let (w, h) = (400u32, 600u32);
+        let mut img = RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = (232 - x * 52 / (w - 1)) as u8;
+                img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        let mut page = DynamicImage::ImageRgb8(img);
+        composite_watermark(&mut page, (0.1, 0.45, 0.8, 0.1), [95, 80, 70]);
+        let t = solid_template(0.1, 0.45, 0.8, 0.1, 32, 8);
+        let mut after = page;
+        EditOpWrapper::new(t).apply(&mut after);
+        let after = after.to_rgba8();
+        // 帯の縁（前線が横から来る部分）は避けて内側で検証する
+        let (x0, x1) = ((0.1 * w as f32) as u32 + 4, (0.9 * w as f32) as u32 - 4);
+        let (y0, y1) = ((0.45 * h as f32) as u32, (0.55 * h as f32) as u32);
+        let mut max_dev = 0i32;
+        for x in x0..x1 {
+            let expect = (232 - x * 52 / (w - 1)) as i32;
+            for y in y0..y1 {
+                let p = after.get_pixel(x, y);
+                for &c in &[p[0], p[1], p[2]] {
+                    max_dev = max_dev.max((c as i32 - expect).abs());
+                }
+            }
+        }
+        assert!(
+            max_dev <= 4,
+            "水平グラデーションが列ごとに復元される（縦に引き伸ばさない）: max_dev={max_dev}"
+        );
     }
 
     #[test]
