@@ -100,6 +100,8 @@ pub struct ExportOptions {
     pub jpeg_quality: u8,
     /// PNG 圧縮レベル。PNG 以外では使われない。
     pub png_level: PngLevel,
+    /// WebP 品質 (1..=100・非可逆 VP8)。WebP 以外では使われない。
+    pub webp_quality: u8,
 }
 
 impl Default for ExportOptions {
@@ -109,6 +111,7 @@ impl Default for ExportOptions {
             image_format: ExportImageFormat::Jpeg,
             jpeg_quality: 90,
             png_level: PngLevel::default(),
+            webp_quality: 90,
         }
     }
 }
@@ -733,7 +736,7 @@ fn page_name_pad(count: usize) -> usize {
 }
 
 /// ページ画像を指定形式のバイト列へエンコードする。
-/// JPEG は品質 (1..=100)・PNG は圧縮レベル・WebP は lossless 固定。
+/// JPEG/WebP は品質 (1..=100)・PNG は圧縮レベル。
 fn encode_image(img: &DynamicImage, options: &ExportOptions) -> Vec<u8> {
     let mut buf = Vec::new();
     match options.image_format {
@@ -758,9 +761,13 @@ fn encode_image(img: &DynamicImage, options: &ExportOptions) -> Vec<u8> {
                 .expect("in-memory png encode cannot fail");
         }
         ExportImageFormat::Webp => {
-            // image 0.25 の WebP エンコーダは lossless (VP8L) のみ。品質指定は不可のため無劣化固定
-            img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::WebP)
-                .expect("in-memory webp encode cannot fail");
+            // image crate の WebP エンコーダは lossless (VP8L) 固定のため、libwebp
+            // バインディング（webp crate）で非可逆 VP8 エンコードする。品質 1..=100 で
+            // サイズと画質のバランスを取る（高品質ほど綺麗で大きい）。
+            let encoder = webp::Encoder::from_image(img)
+                .expect("webp encoder init cannot fail");
+            let webp = encoder.encode(options.webp_quality as f32);
+            buf.extend_from_slice(&webp);
         }
     }
     buf
@@ -1277,6 +1284,70 @@ mod tests {
         low.jpeg_quality = 30;
         let mut high = low;
         high.jpeg_quality = 95;
+
+        let low_size = estimate_export_size(&snapshot, &low, &mut |_, _| {}).unwrap();
+        let high_size = estimate_export_size(&snapshot, &high, &mut |_, _| {}).unwrap();
+        assert!(
+            low_size < high_size,
+            "低品質の方が小さくなるはず: low={low_size} high={high_size}"
+        );
+    }
+
+    /// WebP 品質（非可逆 VP8）: 品質を下げると小さくなり、どちらも WebP として
+    /// デコードできて寸法が保たれる。
+    #[test]
+    fn webp_quality_changes_size() {
+        // ノイズ主体の画像の方が非可逆圧縮の品質差が出やすい
+        let mut img = RgbImage::new(64, 64);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgb([
+                ((x * 7 + y * 3) % 256) as u8,
+                ((x * 11 + y * 5) % 256) as u8,
+                ((x * 13 + y * 17) % 256) as u8,
+            ]);
+        }
+        let dyn_img = DynamicImage::ImageRgb8(img);
+        let mut opts = ExportOptions::default();
+        opts.image_format = ExportImageFormat::Webp;
+
+        opts.webp_quality = 10;
+        let low = encode_image(&dyn_img, &opts);
+        opts.webp_quality = 95;
+        let high = encode_image(&dyn_img, &opts);
+
+        for bytes in [&low, &high] {
+            let dec = image::load_from_memory(bytes).unwrap();
+            assert_eq!((dec.width(), dec.height()), (64, 64));
+        }
+        assert!(
+            low.len() < high.len(),
+            "低品質の方が小さいはず: low={} high={}",
+            low.len(),
+            high.len()
+        );
+    }
+
+    /// WebP 品質でもサイズ見積りが変わる（低品質ほど小さい）。
+    #[test]
+    fn estimate_changes_with_webp_quality() {
+        let mut book = Book::new("品質webp");
+        let mut img = RgbImage::new(80, 80);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgb([
+                ((x * 3 + y) % 256) as u8,
+                ((x ^ (y * 5)) % 256) as u8,
+                ((x * y) % 256) as u8,
+            ]);
+        }
+        book.add_page(DynamicImage::ImageRgb8(img));
+        book.add_page(page_img(80, 80, [120, 120, 120]));
+        let snapshot = book.export_snapshot();
+
+        let mut low = ExportOptions::default();
+        low.image_format = ExportImageFormat::Webp;
+        low.webp_quality = 30;
+        let mut high = low;
+        high.webp_quality = 95;
 
         let low_size = estimate_export_size(&snapshot, &low, &mut |_, _| {}).unwrap();
         let high_size = estimate_export_size(&snapshot, &high, &mut |_, _| {}).unwrap();
