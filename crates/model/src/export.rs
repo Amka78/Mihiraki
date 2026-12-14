@@ -61,6 +61,36 @@ impl ExportImageFormat {
     }
 }
 
+/// PNG の圧縮レベル（可逆圧縮なので品質の概念はなく、速度/サイズのトレードオフ）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PngLevel {
+    /// 高速（既定。画質は変わらずファイルサイズは大きめ）
+    #[default]
+    Fast,
+    /// 標準
+    Standard,
+    /// 最高圧縮（エンコードは遅いが少し小さくなる）
+    Best,
+}
+
+impl PngLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            PngLevel::Fast => "高速",
+            PngLevel::Standard => "標準",
+            PngLevel::Best => "最高",
+        }
+    }
+
+    fn compression_type(self) -> image::codecs::png::CompressionType {
+        match self {
+            PngLevel::Fast => image::codecs::png::CompressionType::Fast,
+            PngLevel::Standard => image::codecs::png::CompressionType::Default,
+            PngLevel::Best => image::codecs::png::CompressionType::Best,
+        }
+    }
+}
+
 /// 書き出しオプション
 #[derive(Debug, Clone, Copy)]
 pub struct ExportOptions {
@@ -68,6 +98,8 @@ pub struct ExportOptions {
     pub image_format: ExportImageFormat,
     /// JPEG 品質 (1..=100)。JPEG 以外では使われない。
     pub jpeg_quality: u8,
+    /// PNG 圧縮レベル。PNG 以外では使われない。
+    pub png_level: PngLevel,
 }
 
 impl Default for ExportOptions {
@@ -76,6 +108,7 @@ impl Default for ExportOptions {
             format: ExportFormat::Cbz,
             image_format: ExportImageFormat::Jpeg,
             jpeg_quality: 90,
+            png_level: PngLevel::default(),
         }
     }
 }
@@ -498,6 +531,21 @@ pub fn export_book_snapshot(
 
 // ---- CBZ ----
 
+/// 書き出しサイズの見積り（全ページを指定オプションで実際にエンコードして合計バイト数を測る）。
+///
+/// 書き出し本体と同じレンダリング → エンコードを行うため誤差はほぼ無い（ZIP ヘッダ等の
+/// コンテナ分は含まない。CBZ/EPUB とも画像は既にエンコード済みなためコンテナの差分は小さく、
+/// エンコードバイト合計が実使用サイズの支配項になる）。CPU バウンドなので並列チャンクで実行し、
+/// 進捗はチャンク単位で報告する（`progress(done, total)`、total はページ数）。
+pub fn estimate_export_size(
+    snapshot: &BookSnapshot,
+    options: &ExportOptions,
+    progress: &mut dyn FnMut(usize, usize),
+) -> Result<usize, ExportError> {
+    let encoded = render_encode_all(snapshot, options, progress)?;
+    Ok(encoded.iter().map(|b| b.len()).sum())
+}
+
 /// 書き出し実行部（CBZ）。ページの「デコード → 履歴適用 → エンコード」は並列で行い、
 /// ZIP ヘッダ（順序が意味を持つ）のみ直列で書き出す。
 fn write_cbz(
@@ -684,7 +732,8 @@ fn page_name_pad(count: usize) -> usize {
     count.max(1).to_string().len().max(4)
 }
 
-/// ページ画像を指定形式のバイト列へエンコードする。JPEG は品質指定。
+/// ページ画像を指定形式のバイト列へエンコードする。
+/// JPEG は品質 (1..=100)・PNG は圧縮レベル・WebP は lossless 固定。
 fn encode_image(img: &DynamicImage, options: &ExportOptions) -> Vec<u8> {
     let mut buf = Vec::new();
     match options.image_format {
@@ -699,10 +748,17 @@ fn encode_image(img: &DynamicImage, options: &ExportOptions) -> Vec<u8> {
                 .expect("in-memory jpeg encode cannot fail");
         }
         ExportImageFormat::Png => {
-            img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            // PNG は可逆圧縮なので品質を持たず、圧縮レベル（速度/サイズのトレードオフ）を指定する
+            let enc = image::codecs::png::PngEncoder::new_with_quality(
+                &mut buf,
+                options.png_level.compression_type(),
+                image::codecs::png::FilterType::Adaptive,
+            );
+            img.write_with_encoder(enc)
                 .expect("in-memory png encode cannot fail");
         }
         ExportImageFormat::Webp => {
+            // image 0.25 の WebP エンコーダは lossless (VP8L) のみ。品質指定は不可のため無劣化固定
             img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::WebP)
                 .expect("in-memory webp encode cannot fail");
         }
@@ -1125,5 +1181,108 @@ mod tests {
         // 1970..2025 の 56 年（うちうるう年 14）→ 20454 日、+2026 年の 1/1〜11/30 の 334 日
         // → 20788 が 2026-11-30 で、2026-12-05 は 20792
         assert_eq!(civil_from_days(20_792), (2026, 12, 5));
+    }
+
+    /// PNG 圧縮レベル: 各レベルでエンコードでき、内容（画素値）は変わらない。
+    /// 最高圧縮の方が高速より小さくなる（同じ画像・可逆圧縮なので）。
+    #[test]
+    fn png_level_changes_size_but_not_pixels() {
+        // ノイズより平坦な画像の方が可逆圧縮の差が出やすいため、大きな単色 + ノイズ帯を使う
+        let mut img = RgbImage::new(64, 64);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            if x < 48 {
+                *p = Rgb([200, 180, 160]);
+            } else {
+                *p = Rgb([((x * 7) % 256) as u8, ((y * 13) % 256) as u8, 128]);
+            }
+        }
+        let dyn_img = DynamicImage::ImageRgb8(img);
+        let mut opts = ExportOptions::default();
+        opts.image_format = ExportImageFormat::Png;
+
+        opts.png_level = PngLevel::Fast;
+        let fast = encode_image(&dyn_img, &opts);
+        opts.png_level = PngLevel::Best;
+        let best = encode_image(&dyn_img, &opts);
+
+        // どちらも PNG としてデコードでき、画素が完全一致する（可逆）
+        for bytes in [&fast, &best] {
+            let dec = image::load_from_memory(bytes).unwrap().to_rgb8();
+            assert_eq!(dec, dyn_img.to_rgb8());
+        }
+        // 平坦部分が大きい場合、Best は Fast 以上に小さくなるか同程度
+        assert!(
+            best.len() <= fast.len() + 64,
+            "best={} fast={}",
+            best.len(),
+            fast.len()
+        );
+    }
+
+    /// サイズ見積り: 全ページ分のエンコードバイト合計を返し、進捗は最終的に done == ページ数。
+    #[test]
+    fn estimate_export_size_sums_all_pages() {
+        let mut book = Book::new("見積り");
+        book.add_page(page_img(30, 20, [200, 190, 180]));
+        book.add_page(page_img(30, 20, [10, 90, 200]));
+        book.add_page(page_img(30, 20, [250, 250, 250]));
+        let snapshot = book.export_snapshot();
+        let mut opts = ExportOptions::default();
+        opts.image_format = ExportImageFormat::Jpeg;
+        opts.jpeg_quality = 50;
+
+        let mut steps = Vec::new();
+        let total = estimate_export_size(&snapshot, &opts, &mut |done, count| {
+            steps.push((done, count));
+        })
+        .unwrap();
+        assert!(total > 0, "合計バイト数が 0");
+        assert_eq!(steps.last(), Some(&(3, 3)));
+        assert!(steps.windows(2).all(|w| w[0].0 <= w[1].0));
+
+        // 同じ条件で CBZ を実際に書き出し、画像バイト合計が書き出しサイズの支配項になっている
+        // （ZIP は Deflated だが実画像は既に圧縮済みのため大きくは縮まない。テスト画像は
+        // 単色主体で ZIP 側がさらに縮めることがあるため、合計を大きく超えないことだけ確認）
+        let dir = std::env::temp_dir().join(format!("miho_estimate_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("est.cbz");
+        export_book_snapshot(&snapshot, &opts, &path, &mut |_, _| {}).unwrap();
+        let file_len = std::fs::metadata(&path).unwrap().len() as usize;
+        assert!(
+            file_len <= total * 2 + 4096,
+            "file={file_len} images={total}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 圧縮率（JPEG 品質）でサイズ見積りが変わる: 低品質ほど小さくなる。
+    #[test]
+    fn estimate_changes_with_jpeg_quality() {
+        let mut book = Book::new("品質");
+        // 写真らしい複雑な画像（平坦だと品質差が出にくい）
+        let mut img = RgbImage::new(80, 80);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgb([
+                ((x * 3 + y) % 256) as u8,
+                ((x ^ (y * 5)) % 256) as u8,
+                ((x * y) % 256) as u8,
+            ]);
+        }
+        book.add_page(DynamicImage::ImageRgb8(img));
+        book.add_page(page_img(80, 80, [120, 120, 120]));
+        let snapshot = book.export_snapshot();
+
+        let mut low = ExportOptions::default();
+        low.image_format = ExportImageFormat::Jpeg;
+        low.jpeg_quality = 30;
+        let mut high = low;
+        high.jpeg_quality = 95;
+
+        let low_size = estimate_export_size(&snapshot, &low, &mut |_, _| {}).unwrap();
+        let high_size = estimate_export_size(&snapshot, &high, &mut |_, _| {}).unwrap();
+        assert!(
+            low_size < high_size,
+            "低品質の方が小さくなるはず: low={low_size} high={high_size}"
+        );
     }
 }

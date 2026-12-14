@@ -20,9 +20,9 @@ use gpui::{
 };
 use model::book::{Book, PageId};
 use model::export::{
-    ExportError, ExportFormat, ExportImageFormat, ExportOptions, FreezeResult,
-    compute_align_shifts, compute_freeze, compute_warp_shifts, export_book_snapshot,
-    freeze_page_now,
+    ExportError, ExportFormat, ExportImageFormat, ExportOptions, FreezeResult, PngLevel,
+    compute_align_shifts, compute_freeze, compute_warp_shifts, estimate_export_size,
+    export_book_snapshot, freeze_page_now,
 };
 use model::load::{load_book_from, load_book_from_args};
 use model::deskew::{
@@ -615,6 +615,12 @@ struct SpreadWindow {
     export_format: ExportFormat,
     /// 書き出しページ画像のエンコード形式
     export_image_format: ExportImageFormat,
+    /// 書き出しの JPEG 品質（1..=100・JPEG 選択時のみ有効）
+    export_jpeg_quality: u8,
+    /// 書き出しの PNG 圧縮レベル（PNG 選択時のみ有効）
+    export_png_level: model::export::PngLevel,
+    /// 書き出しサイズの見積り（実行中は進捗、完了は合計バイト数）
+    estimate_outcome: EstimateOutcome,
     /// 書き出しの進捗・結果（書き出しダイアログに表示）
     export_outcome: ExportOutcome,
     /// 凍結（履歴焼き込み）の状態表示
@@ -662,6 +668,18 @@ enum ExportOutcome {
 struct ExportProgress {
     done: usize,
     total: usize,
+}
+
+/// 書き出しサイズ見積りの状態（書き出しダイアログに表示）。
+enum EstimateOutcome {
+    /// 未実行
+    Idle,
+    /// 見積り計算中（全ページをエンコードして合計を測る）
+    Running(Arc<Mutex<ExportProgress>>),
+    /// 完了。合計バイト数。
+    Ok(usize),
+    /// 失敗。理由。
+    Err(String),
 }
 
 /// 一括適用の実行中ジョブ（ops は適用前に組み立て済みで、適用のみをチャンクで行う）。
@@ -789,6 +807,9 @@ impl SpreadWindow {
             status: None,
             export_format: ExportFormat::Cbz,
             export_image_format: ExportImageFormat::Jpeg,
+            export_jpeg_quality: 90,
+            export_png_level: model::export::PngLevel::default(),
+            estimate_outcome: EstimateOutcome::Idle,
             export_outcome: ExportOutcome::Idle,
             freeze_state: FreezeState::Idle,
             batch: None,
@@ -1177,6 +1198,7 @@ impl SpreadWindow {
             || self.warp_detect.is_some()
             || matches!(self.freeze_state, FreezeState::Running(_))
             || matches!(self.export_outcome, ExportOutcome::Running(_))
+            || matches!(self.estimate_outcome, EstimateOutcome::Running(_))
     }
 
     /// ビジー表示用の (ラベル, 完了数, 総数)。実行中でなければ None。
@@ -1204,6 +1226,10 @@ impl SpreadWindow {
         if let ExportOutcome::Running(p) = &self.export_outcome {
             let p = p.lock().unwrap();
             return Some(("書き出し".to_string(), p.done, p.total));
+        }
+        if let EstimateOutcome::Running(p) = &self.estimate_outcome {
+            let p = p.lock().unwrap();
+            return Some(("サイズ見積り".to_string(), p.done, p.total));
         }
         None
     }
@@ -4543,7 +4569,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let options = ExportOptions {
             format: self.export_format,
             image_format: self.export_image_format,
-            ..ExportOptions::default()
+            jpeg_quality: self.export_jpeg_quality,
+            png_level: self.export_png_level,
         };
         // 軽量スナップショット（デコード済み画像はコピーしない）を取り、以後は本に触らない
         let snapshot = self.book.export_snapshot();
@@ -4575,6 +4602,49 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let this = cx.entity().downgrade();
         App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
             poll_export_progress(this, cx, path, progress, done_rx).await
+        })
+        .detach();
+    }
+
+    /// 「見積り」ボタン: 全ページを指定の圧縮率（JPEG 品質 / PNG レベル）で実際に
+    /// エンコードし、書き出しファイルの概算サイズ（画像バイト合計）を測る。
+    /// 書き出し本体と同じバックグラウンド方式で、実行中は進捗を表示する。
+    fn do_estimate_export(&mut self, cx: &mut Context<SpreadWindow>) {
+        if matches!(self.estimate_outcome, EstimateOutcome::Running(_)) {
+            return;
+        }
+        if self.page_count() == 0 {
+            self.estimate_outcome = EstimateOutcome::Err("ページがありません".to_string());
+            cx.notify();
+            return;
+        }
+        let options = ExportOptions {
+            format: self.export_format,
+            image_format: self.export_image_format,
+            jpeg_quality: self.export_jpeg_quality,
+            png_level: self.export_png_level,
+        };
+        let snapshot = self.book.export_snapshot();
+        let progress = Arc::new(Mutex::new(ExportProgress {
+            done: 0,
+            total: snapshot.page_count(),
+        }));
+        self.estimate_outcome = EstimateOutcome::Running(progress.clone());
+        cx.notify();
+
+        let (done_tx, done_rx) = mpsc::channel::<Result<usize, ExportError>>();
+        let progress2 = progress.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let result = estimate_export_size(&snapshot, &options, &mut |done, total| {
+                    *progress2.lock().unwrap() = ExportProgress { done, total };
+                });
+                let _ = done_tx.send(result);
+            })
+            .detach();
+        let this = cx.entity().downgrade();
+        App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
+            poll_estimate_progress(this, cx, progress, done_rx).await
         })
         .detach();
     }
@@ -4765,6 +4835,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.tool = Tool::None;
         self.params = ParamState::default();
         self.export_outcome = ExportOutcome::Idle;
+        self.estimate_outcome = EstimateOutcome::Idle;
         self.freeze_state = FreezeState::Idle;
         let slots = self.slot_count();
         self.offset = self.offset.min(slots.saturating_sub(1));
@@ -5090,6 +5161,53 @@ async fn poll_export_progress(
             if this
                 .update(&mut *cx, |this, cx| {
                     if matches!(this.export_outcome, ExportOutcome::Running(_)) {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(50))
+            .await;
+    }
+}
+
+/// サイズ見積りの完了まで進捗の再描画を促す（do_estimate_export の続き）。
+/// 進捗が変わったときだけ `notify` し、50ms ごとに完了を確認する。
+async fn poll_estimate_progress(
+    this: gpui::WeakEntity<SpreadWindow>,
+    cx: &mut gpui::AsyncApp,
+    progress: Arc<Mutex<ExportProgress>>,
+    done_rx: mpsc::Receiver<Result<usize, ExportError>>,
+) {
+    let mut last_seen = (0usize, 0usize);
+    loop {
+        match done_rx.try_recv() {
+            Ok(result) => {
+                let _ = this.update(&mut *cx, |this, cx| {
+                    this.estimate_outcome = match result {
+                        Ok(bytes) => EstimateOutcome::Ok(bytes),
+                        Err(e) => EstimateOutcome::Err(format!("見積りに失敗: {e}")),
+                    };
+                    cx.notify();
+                });
+                break;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => break,
+        }
+        let current = {
+            let p = progress.lock().unwrap();
+            (p.done, p.total)
+        };
+        if current != last_seen {
+            last_seen = current;
+            if this
+                .update(&mut *cx, |this, cx| {
+                    if matches!(this.estimate_outcome, EstimateOutcome::Running(_)) {
                         cx.notify();
                     }
                 })
@@ -7201,6 +7319,17 @@ fn param_value(text: String) -> impl IntoElement {
         .child(text)
 }
 
+/// バイト数を人が読みやすい表記（KB / MB）へ。1 KB = 1000 B。
+fn format_size(bytes: usize) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.1} KB", bytes as f64 / 1_000.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// 編集行: 適用範囲（左/右/表示中、単ページ表示中は左/右を非表示）+ 凍結 / 凍結を戻す。
 /// 凍結は右パネルでチェックしたページに一括適用する（実行中は無効化・進捗を右端に表示）。
 fn edit_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
@@ -8500,6 +8629,7 @@ fn export_dialog(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> imp
                         }
                         this.export_image_format = ExportImageFormat::Jpeg;
                         this.export_outcome = ExportOutcome::Idle;
+                        this.estimate_outcome = EstimateOutcome::Idle;
                         cx.notify();
                     },
                 ))
@@ -8514,6 +8644,7 @@ fn export_dialog(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> imp
                         }
                         this.export_image_format = ExportImageFormat::Png;
                         this.export_outcome = ExportOutcome::Idle;
+                        this.estimate_outcome = EstimateOutcome::Idle;
                         cx.notify();
                     },
                 ))
@@ -8528,9 +8659,205 @@ fn export_dialog(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> imp
                         }
                         this.export_image_format = ExportImageFormat::Webp;
                         this.export_outcome = ExportOutcome::Idle;
+                        this.estimate_outcome = EstimateOutcome::Idle;
                         cx.notify();
                     },
                 )),
+        )
+        // 圧縮率（JPEG 品質 / PNG 圧縮レベル / WEBP は無劣化固定）
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("圧縮率"))
+                .child(match this.export_image_format {
+                    ExportImageFormat::Jpeg => {
+                        // JPEG: 品質 1..=100（ステッパー ±5。変更で見積りを無効化）
+                        let q = this.export_jpeg_quality;
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(FG))
+                                    .child(format!("品質 {q}"))
+                                    .into_any_element(),
+                            )
+                            .child(
+                                tool_button(
+                                    "exp-q-m5",
+                                    "−5",
+                                    false,
+                                    cx,
+                                    |this, _ev, _w, cx| {
+                                        this.export_jpeg_quality =
+                                            this.export_jpeg_quality.saturating_sub(5).max(1);
+                                        this.estimate_outcome = EstimateOutcome::Idle;
+                                        cx.notify();
+                                    },
+                                )
+                                .into_any_element(),
+                            )
+                            .child(
+                                tool_button(
+                                    "exp-q-p5",
+                                    "+5",
+                                    false,
+                                    cx,
+                                    |this, _ev, _w, cx| {
+                                        this.export_jpeg_quality =
+                                            this.export_jpeg_quality.saturating_add(5).min(100);
+                                        this.estimate_outcome = EstimateOutcome::Idle;
+                                        cx.notify();
+                                    },
+                                )
+                                .into_any_element(),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(FG_DIM))
+                                    .child("（高いほど綺麗・大きい）")
+                                    .into_any_element(),
+                            )
+                            .into_any_element()
+                    }
+                    ExportImageFormat::Png => {
+                        // PNG: 圧縮レベル 3 択（可逆圧縮なので品質ではなく速度/サイズ）
+                        let level = this.export_png_level;
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                tool_button(
+                                    "exp-png-fast",
+                                    "高速",
+                                    level == PngLevel::Fast,
+                                    cx,
+                                    |this, _ev, _w, cx| {
+                                        this.export_png_level = PngLevel::Fast;
+                                        this.estimate_outcome = EstimateOutcome::Idle;
+                                        cx.notify();
+                                    },
+                                )
+                                .into_any_element(),
+                            )
+                            .child(
+                                tool_button(
+                                    "exp-png-std",
+                                    "標準",
+                                    level == PngLevel::Standard,
+                                    cx,
+                                    |this, _ev, _w, cx| {
+                                        this.export_png_level = PngLevel::Standard;
+                                        this.estimate_outcome = EstimateOutcome::Idle;
+                                        cx.notify();
+                                    },
+                                )
+                                .into_any_element(),
+                            )
+                            .child(
+                                tool_button(
+                                    "exp-png-best",
+                                    "最高",
+                                    level == PngLevel::Best,
+                                    cx,
+                                    |this, _ev, _w, cx| {
+                                        this.export_png_level = PngLevel::Best;
+                                        this.estimate_outcome = EstimateOutcome::Idle;
+                                        cx.notify();
+                                    },
+                                )
+                                .into_any_element(),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(FG_DIM))
+                                    .child("（可逆圧縮。サイズ差は小さめ）")
+                                    .into_any_element(),
+                            )
+                            .into_any_element()
+                    }
+                    ExportImageFormat::Webp => div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("無劣化（lossless 固定）")
+                        .into_any_element(),
+                }),
+        )
+        // サイズ見積り: 全ページを指定の圧縮率でエンコードして合計バイト数を測る
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    tool_button(
+                        "do-estimate",
+                        busy_label(this, "見積り"),
+                        true,
+                        cx,
+                        |this, _ev, _w, cx| {
+                            this.do_estimate_export(cx);
+                            cx.notify();
+                        },
+                    )
+                    .into_any_element(),
+                )
+                .child(match &this.estimate_outcome {
+                    EstimateOutcome::Idle => div()
+                        .text_xs()
+                        .text_color(rgb(FG_DIM))
+                        .child("全ページをこの圧縮率でエンコードした合計サイズを算出")
+                        .into_any_element(),
+                    EstimateOutcome::Running(progress) => {
+                        let (done, total) = {
+                            let p = progress.lock().unwrap();
+                            (p.done, p.total)
+                        };
+                        let pct = if total > 0 {
+                            done.saturating_mul(100) / total
+                        } else {
+                            0
+                        };
+                        div()
+                            .text_xs()
+                            .text_color(rgb(ACCENT))
+                            .child(format!("見積り中… {done}/{total} ({pct}%)"))
+                            .into_any_element()
+                    }
+                    EstimateOutcome::Ok(bytes) => {
+                        let bytes = *bytes;
+                        let size = format_size(bytes);
+                        let per_page = if this.page_count() > 0 {
+                            format!(
+                                "・ページ平均 {}",
+                                format_size(bytes / this.page_count().max(1))
+                            )
+                        } else {
+                            String::new()
+                        };
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x3fb950))
+                            .child(format!("約 {size}{per_page}"))
+                            .into_any_element()
+                    }
+                    EstimateOutcome::Err(msg) => div()
+                        .text_xs()
+                        .text_color(rgb(0xff6b6b))
+                        .child(msg.clone())
+                        .into_any_element(),
+                }),
         )
         // 出力先（自動決定: 読み込み元の隣に <title>_mihiraki.cbz|.epub）
         .child(
