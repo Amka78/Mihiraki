@@ -662,6 +662,8 @@ struct SpreadWindow {
     export_jpeg_quality: u8,
     /// 書き出しの PNG 圧縮レベル（PNG 選択時のみ有効）
     export_png_level: model::export::PngLevel,
+    /// 書き出しの WebP 品質（1..=100・非可逆 VP8・WebP 選択時のみ有効）
+    export_webp_quality: u8,
     /// 書き出しサイズの見積り（実行中は進捗、完了は合計バイト数）
     estimate_outcome: EstimateOutcome,
     /// 書き出しの進捗・結果（書き出しダイアログに表示）
@@ -862,6 +864,7 @@ impl SpreadWindow {
             export_image_format: ExportImageFormat::Jpeg,
             export_jpeg_quality: 90,
             export_png_level: model::export::PngLevel::default(),
+            export_webp_quality: 90,
             estimate_outcome: EstimateOutcome::Idle,
             export_outcome: ExportOutcome::Idle,
             freeze_state: FreezeState::Idle,
@@ -4677,6 +4680,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             image_format: self.export_image_format,
             jpeg_quality: self.export_jpeg_quality,
             png_level: self.export_png_level,
+            webp_quality: self.export_webp_quality,
         };
         // 軽量スナップショット（デコード済み画像はコピーしない）を取り、以後は本に触らない
         let snapshot = self.book.export_snapshot();
@@ -4712,7 +4716,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         .detach();
     }
 
-    /// 「見積り」ボタン: 全ページを指定の圧縮率（JPEG 品質 / PNG レベル）で実際に
+    /// 「見積り」ボタン: 全ページを指定の圧縮率（JPEG/WebP 品質 / PNG レベル）で実際に
     /// エンコードし、書き出しファイルの概算サイズ（画像バイト合計）を測る。
     /// 書き出し本体と同じバックグラウンド方式で、実行中は進捗を表示する。
     fn do_estimate_export(&mut self, cx: &mut Context<SpreadWindow>) {
@@ -4729,6 +4733,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             image_format: self.export_image_format,
             jpeg_quality: self.export_jpeg_quality,
             png_level: self.export_png_level,
+            webp_quality: self.export_webp_quality,
         };
         let snapshot = self.book.export_snapshot();
         let progress = Arc::new(Mutex::new(ExportProgress {
@@ -9007,7 +9012,7 @@ fn export_dialog(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> imp
                     },
                 )),
         )
-        // 圧縮率（JPEG 品質 / PNG 圧縮レベル / WEBP は無劣化固定）
+        // 圧縮率（JPEG/WebP 品質 / PNG 圧縮レベル）
         .child(
             div()
                 .flex()
@@ -9129,11 +9134,60 @@ fn export_dialog(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> imp
                             )
                             .into_any_element()
                     }
-                    ExportImageFormat::Webp => div()
-                        .text_xs()
-                        .text_color(rgb(FG_DIM))
-                        .child("無劣化（lossless 固定）")
-                        .into_any_element(),
+                    ExportImageFormat::Webp => {
+                        // WebP: 非可逆 VP8 の品質 1..=100（ステッパー ±5。変更で見積りを無効化）
+                        let q = this.export_webp_quality;
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(FG))
+                                    .child(format!("品質 {q}"))
+                                    .into_any_element(),
+                            )
+                            .child(
+                                tool_button(
+                                    "exp-wq-m5",
+                                    "−5",
+                                    false,
+                                    cx,
+                                    |this, _ev, _w, cx| {
+                                        this.export_webp_quality =
+                                            this.export_webp_quality.saturating_sub(5).max(1);
+                                        this.estimate_outcome = EstimateOutcome::Idle;
+                                        cx.notify();
+                                    },
+                                )
+                                .into_any_element(),
+                            )
+                            .child(
+                                tool_button(
+                                    "exp-wq-p5",
+                                    "+5",
+                                    false,
+                                    cx,
+                                    |this, _ev, _w, cx| {
+                                        this.export_webp_quality =
+                                            this.export_webp_quality.saturating_add(5).min(100);
+                                        this.estimate_outcome = EstimateOutcome::Idle;
+                                        cx.notify();
+                                    },
+                                )
+                                .into_any_element(),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(FG_DIM))
+                                    .child("（高いほど綺麗・大きい）")
+                                    .into_any_element(),
+                            )
+                            .into_any_element()
+                    }
                 }),
         )
         // サイズ見積り: 全ページを指定の圧縮率でエンコードして合計バイト数を測る
