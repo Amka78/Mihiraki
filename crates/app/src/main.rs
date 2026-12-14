@@ -6143,7 +6143,7 @@ fn menu_separator() -> impl IntoElement {
     div().h(px(1.0)).my_1().mx_2().bg(rgb(0x000000))
 }
 
-/// ページ一覧の右クリック コンテキストメニュー（基準設定 / 前後移動 / 凍結・凍結を戻す / 複製 / 削除）。
+/// ページ一覧の右クリック コンテキストメニュー（基準設定 / 前後・先頭・末尾移動 / 凍結・凍結を戻す / 複製 / 削除）。
 /// `deferred(anchored().position(カーソル位置))` で開く。「凍結」は編集履歴があるページだけ、
 /// 「凍結を戻す」は凍結済みページだけに出る。
 fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
@@ -6168,8 +6168,15 @@ fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         )
         .into_any_element(),
     );
-    // 前後への移動（ドラッグ&ドロップの代替。1 ページだけの移動はメニューで確実にできる）
+    // 前後・先頭・末尾への移動（ドラッグ&ドロップの代替。メニューで確実に移動できる）
     if page > 0 {
+        items.push(
+            menu_item("ctx-move-first", "先頭へ移動", "", cx, move |this, _w, cx| {
+                this.ctx_menu = None;
+                this.do_reorder(page, 0, cx);
+            })
+            .into_any_element(),
+        );
         items.push(
             menu_item("ctx-move-prev", "1 つ前へ移動", "", cx, move |this, _w, cx| {
                 this.ctx_menu = None;
@@ -6183,6 +6190,14 @@ fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
             menu_item("ctx-move-next", "1 つ後ろへ移動", "", cx, move |this, _w, cx| {
                 this.ctx_menu = None;
                 this.do_reorder(page, page + 2, cx);
+            })
+            .into_any_element(),
+        );
+        items.push(
+            menu_item("ctx-move-last", "末尾へ移動", "", cx, move |this, _w, cx| {
+                this.ctx_menu = None;
+                let n = this.page_count();
+                this.do_reorder(page, n, cx);
             })
             .into_any_element(),
         );
