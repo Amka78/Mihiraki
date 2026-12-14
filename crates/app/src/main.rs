@@ -527,6 +527,8 @@ struct SpreadWindow {
     insert_h: u32,
     /// ページ分割: クリックで選択した分割対象ページ（None = 未選択）
     split_sel: Option<usize>,
+    /// ページ分割: 右半分を先頭にするか（false = 左→右・既定、true = 右→左・右綴じ本向け）
+    split_right_first: bool,
     params: ParamState,
     /// トリミングのドラッグ中
     drag: Option<DragState>,
@@ -771,6 +773,7 @@ impl SpreadWindow {
             insert_w: 1000,
             insert_h: 1400,
             split_sel: None,
+            split_right_first: false,
             params: ParamState::default(),
             drag: None,
             crop: None,
@@ -4301,21 +4304,21 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         if page >= self.page_count() {
             return false;
         }
-        let Some((_left_id, _right_id)) = self.book.split_page(page) else {
+        let Some((_left_id, _right_id)) = self.book.split_page(page, self.split_right_first) else {
             return false;
         };
-        // index がずれる状態を修正（分割位置 = page。元ページが左・右の 2 ページに置き換わる）
+        // index がずれる状態を修正（分割位置 = page。元ページが左右 2 ページに置き換わる）
         if let Some(b) = self.fit_basis
             && b > page
         {
             self.fit_basis = Some(b + 1);
         }
-        // チェック状態: 元ページのチェックを左ページへ引き継ぎ、右ページは未チェック
+        // チェック状態: 元ページのチェックを先頭ページ（元と同じ位置）へ引き継ぎ、2 ページ目は未チェック
         let old_checked = self.checked.get(page).copied().unwrap_or(false);
         self.checked.remove(page.min(self.checked.len()));
         self.checked.insert(page.min(self.checked.len()), old_checked);
         self.checked.insert((page + 1).min(self.checked.len()), false);
-        // 選択は左ページ（元ページと同じ位置）へ
+        // 選択は先頭ページ（元ページと同じ位置）へ
         if let Some(s) = self.selected
             && s > page
         {
@@ -4372,11 +4375,13 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.deskew_line = None;
         self.split_sel = None;
         // ページ数が 1 増える（表示も 1 ページぶん増えるためスロット数を確認）
+        let order = if self.split_right_first { "右→左" } else { "左→右" };
         self.status = Some(format!(
-            "p.{} を左右 2 ページ（p.{}・p.{}）に分割しました（{} ページ）",
+            "p.{} を左右 2 ページ（p.{}・p.{}）に分割しました（{}・{} ページ）",
             page + 1,
             page + 1,
             page + 2,
+            order,
             self.page_count()
         ));
         cx.notify();
@@ -4422,9 +4427,11 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         targets.sort_unstable();
         targets.reverse();
         let anchor = self.current_slot().first().copied().and_then(|i| self.page_at(i));
+        let order = if self.split_right_first { "右→左" } else { "左→右" };
         let mut done_message = format!(
-            "チェック {} ページを左右 2 ページに分割しました（{} ページ）",
+            "チェック {} ページを左右 2 ページに分割しました（{}・{} ページ）",
             targets.len(),
+            order,
             self.page_count() + targets.len()
         );
         if frozen > 0 {
@@ -4848,6 +4855,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.insert_w = 1000;
         self.insert_h = 1400;
         self.split_sel = None;
+        self.split_right_first = false;
         self.drag_from = None;
         self.drop_at = None;
         self.page_drag_pos = None;
@@ -6497,6 +6505,27 @@ fn canvas(
                 let mid = rx + rw / 2.0;
                 let line = vec![(mid, ry + 2.0), (mid, ry + rh - 2.0)];
                 row = row.child(poly_vertex_dots(&line, COLOR_OK, 3.0, false));
+                // 順序バッジ: 先頭ページに「1」・2 ページ目に「2」（左→右 / 右→左 を視覚化）
+                let left_no = if this.split_right_first { "2" } else { "1" };
+                let right_no = if this.split_right_first { "1" } else { "2" };
+                for (bx, no) in [(rx + rw / 4.0, left_no), (rx + rw * 3.0 / 4.0, right_no)] {
+                    row = row.child(
+                        div()
+                            .absolute()
+                            .left(px(bx - 10.0))
+                            .top(px(ry + rh / 2.0 - 10.0))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded_full()
+                            .bg(rgb(COLOR_OK))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(rgb(0xffffff))
+                            .child(no),
+                    );
+                }
             }
         }
     }
@@ -8334,11 +8363,21 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     cx.notify();
                 }))
                 .child(div().w(px(8.0)))
+                .child(div().text_xs().text_color(rgb(FG_DIM)).child("順序"))
+                .child(tool_button("sp-order-lr", "左→右", !this.split_right_first, cx, |this, _ev, _w, cx| {
+                    this.split_right_first = false;
+                    cx.notify();
+                }))
+                .child(tool_button("sp-order-rl", "右→左", this.split_right_first, cx, |this, _ev, _w, cx| {
+                    this.split_right_first = true;
+                    cx.notify();
+                }))
+                .child(div().w(px(8.0)))
                 .child(
                     div()
                         .text_xs()
                         .text_color(rgb(FG_DIM))
-                        .child("選択ページを中央から左右 2 ページに分割（undo 対象外・チェック + 一括適用でまとめて分割できます）"),
+                        .child("中央で 2 ページに分割（undo 対象外・順序は左→右/右→左・チェック + 一括適用でまとめ分割）"),
                 );
         }
         Tool::Align => {

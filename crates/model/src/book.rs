@@ -353,9 +353,11 @@ impl Book {
     /// 空で始まる（見た目を焼き込む方式）。読み込み元バイト列は持たないため、
     /// .miho 保存・書き出しでは PNG フォールバックになる。構造操作なので undo 対象外
     /// （ページ挿入と同じ扱い）。分割位置は中央固定（奇数幅は左 = w/2、右 = w - w/2）。
+    /// `right_first` で書籍上の並び順を選べる: false = 左半分が先（左→右）、
+    /// true = 右半分が先（右→左・右綴じ本向け）。
     /// 凍結（ロック）中のページ・index が範囲外・幅 2px 未満は None。
-    /// 戻り値は (左ページの PageId, 右ページの PageId)。
-    pub fn split_page(&mut self, index: usize) -> Option<(PageId, PageId)> {
+    /// 戻り値は並び順に関わらず (左半分の PageId, 右半分の PageId)。
+    pub fn split_page(&mut self, index: usize, right_first: bool) -> Option<(PageId, PageId)> {
         if index >= self.pages.len() || self.pages[index].is_frozen() {
             return None;
         }
@@ -375,8 +377,14 @@ impl Book {
         self.next_page_id += 1;
         let right_id = PageId(self.next_page_id);
         self.next_page_id += 1;
-        self.pages.insert(index, Page::new(left_id, left_img));
-        self.pages.insert(index + 1, Page::new(right_id, right_img));
+        // 書籍上の並び順: right_first なら右半分を先頭（index）に置く
+        let (first, second) = if right_first {
+            (Page::new(right_id, right_img), Page::new(left_id, left_img))
+        } else {
+            (Page::new(left_id, left_img), Page::new(right_id, right_img))
+        };
+        self.pages.insert(index, first);
+        self.pages.insert(index + 1, second);
         // 旧ページのキャッシュは掃除する（新ページは新しい PageId なので無関係）
         self.rendered.remove(&old.id());
         self.thumbs.remove(&old.id());
@@ -1072,7 +1080,7 @@ mod tests {
         img.put_pixel(3, 0, Rgb([0, 0, 200]));
         let id = book.add_page(DynamicImage::ImageRgb8(img));
 
-        let (left, right) = book.split_page(0).unwrap();
+        let (left, right) = book.split_page(0, false).unwrap();
         assert_eq!(book.page_count(), 2);
         // 左 = 元の左半分（2x1: 赤系）、右 = 右半分（2x1: 青系）
         let l = book.page(left).unwrap().render().to_rgb8();
@@ -1091,7 +1099,7 @@ mod tests {
         let a = book.add_page(page_img(2, 2, [1, 2, 3]));
         let b = book.add_page(page_img(2, 2, [4, 5, 6]));
         let c = book.add_page(page_img(2, 2, [7, 8, 9]));
-        let (l2, r2) = book.split_page(1).unwrap();
+        let (l2, r2) = book.split_page(1, false).unwrap();
         let ids: Vec<PageId> = book.pages().iter().map(|p| p.id()).collect();
         // 分割前: [left, right, a, b, c] → index 1 (right) を分割 → [left, l2, r2, a, b, c]
         assert_eq!(ids, vec![left, l2, r2, a, b, c]);
@@ -1103,7 +1111,7 @@ mod tests {
     fn split_page_odd_width_assigns_extra_to_right() {
         let mut book = Book::new("分割テスト");
         let id = book.add_page(page_img(5, 2, [10, 10, 10]));
-        let (left, right) = book.split_page(0).unwrap();
+        let (left, right) = book.split_page(0, false).unwrap();
         let l = book.page(left).unwrap().source();
         let r = book.page(right).unwrap().source();
         assert_eq!((l.width(), l.height()), (2, 2));
@@ -1117,18 +1125,18 @@ mod tests {
         let mut book = Book::new("分割テスト");
         let id = book.add_page(page_img(4, 4, [10, 10, 10]));
         // 範囲外
-        assert!(book.split_page(1).is_none());
-        assert!(book.split_page(5).is_none());
+        assert!(book.split_page(1, false).is_none());
+        assert!(book.split_page(5, false).is_none());
         // 幅 1px は分割できない
         let narrow = book.add_page(page_img(1, 4, [10, 10, 10]));
-        assert!(book.split_page(1).is_none());
+        assert!(book.split_page(1, false).is_none());
         assert_eq!(book.page_count(), 2);
 
         // 凍結ページは拒否（構造操作だがロックは保護する）
         book.apply_op(id, EditOp::Rotate { quarter_turns: 1 });
         let first_render = book.page(id).unwrap().render();
         assert!(book.page_mut(id).unwrap().freeze_with(first_render, None));
-        assert!(book.split_page(0).is_none());
+        assert!(book.split_page(0, false).is_none());
         // 凍結ページはそのまま残る
         assert!(book.page(id).is_some());
         assert_eq!(book.page_count(), 2);
@@ -1150,7 +1158,7 @@ mod tests {
         let id = book.add_page(DynamicImage::ImageRgb8(img));
         // レベル補正で色を変えてから分割する
         assert!(book.apply_op(id, EditOp::Level { black: 0, white: 128, gamma: 1.0 }));
-        let (left, right) = book.split_page(0).unwrap();
+        let (left, right) = book.split_page(0, false).unwrap();
         let l = book.page(left).unwrap().render().to_rgb8();
         let r = book.page(right).unwrap().render().to_rgb8();
         // レベル補正（white=128 で強めに明るく）の結果が左右に焼き込まれる
@@ -1158,5 +1166,37 @@ mod tests {
         assert_eq!(r.get_pixel(0, 0), &Rgb([0, 20, 0]));
         assert_eq!(book.page(left).unwrap().history().applied().len(), 0);
         assert_eq!(book.page(right).unwrap().history().applied().len(), 0);
+    }
+
+    /// 分割: right_first = true なら右半分が書籍上の先頭（index）になる（右綴じ本向け）。
+    /// 戻り値は並び順に関わらず (左半分, 右半分) の PageId。
+    #[test]
+    fn split_page_right_first_orders_right_half_first() {
+        let mut book = Book::new("分割順序テスト");
+        // 4x1: 左 2 画素を赤・右 2 画素を青
+        let mut img = RgbImage::new(4, 1);
+        img.put_pixel(0, 0, Rgb([255, 0, 0]));
+        img.put_pixel(1, 0, Rgb([200, 0, 0]));
+        img.put_pixel(2, 0, Rgb([0, 0, 255]));
+        img.put_pixel(3, 0, Rgb([0, 0, 200]));
+        book.add_page(DynamicImage::ImageRgb8(img));
+
+        let (left, right) = book.split_page(0, true).unwrap();
+        assert_eq!(book.page_count(), 2);
+        // 書籍上の並びは [右半分（青）, 左半分（赤）]
+        let ids: Vec<PageId> = book.pages().iter().map(|p| p.id()).collect();
+        assert_eq!(ids, vec![right, left]);
+        let first = book.pages()[0].render().to_rgb8();
+        let second = book.pages()[1].render().to_rgb8();
+        assert_eq!(first.get_pixel(0, 0), &Rgb([0, 0, 255]));
+        assert_eq!(second.get_pixel(0, 0), &Rgb([255, 0, 0]));
+        // 奇数幅でも右半分（大きい側）が先頭になる
+        let mut book2 = Book::new("分割順序テスト奇数");
+        book2.add_page(page_img(5, 2, [10, 10, 10]));
+        let (l2, r2) = book2.split_page(0, true).unwrap();
+        assert_eq!(book2.pages()[0].id(), r2);
+        assert_eq!((book2.pages()[0].source().width(), book2.pages()[0].source().height()), (3, 2));
+        assert_eq!(book2.pages()[1].id(), l2);
+        assert_eq!((book2.pages()[1].source().width(), book2.pages()[1].source().height()), (2, 2));
     }
 }
