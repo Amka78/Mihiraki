@@ -465,6 +465,11 @@ const THUMB_MAX_H: u32 = 240;
 /// パネル内サムネイルの表示枠
 const THUMB_BOX_W: f32 = 44.0;
 const THUMB_BOX_H: f32 = 60.0;
+/// ページ一覧の行高さ（サムネイル 60 + 上下パディング 4×2）と行間（gap_1）。
+/// ドロップ位置の計算とドロップ位置線の描画で同じピッチを使う。
+const LIST_ROW_H: f32 = THUMB_BOX_H + 8.0;
+const LIST_ROW_GAP: f32 = 4.0;
+const LIST_ROW_PITCH: f32 = LIST_ROW_H + LIST_ROW_GAP;
 /// 地色統一: 適用率の既定値（%）
 const PULL_STRENGTH_DEFAULT: i32 = 25;
 /// 陰影除去: 補正率の既定値（%）
@@ -648,6 +653,12 @@ struct SpreadWindow {
     drag_from: Option<usize>,
     /// ページ並べ替え: ドロップ位置（0..=ページ数。「行 at の前」に挿入。ページ数 = 末尾）
     drop_at: Option<usize>,
+    /// ページ並べ替え: ドラッグ中の最新ポインタ位置（ウィンドウ座標。自動スクロールとドロップ位置再計算用）
+    page_drag_pos: Option<Point<Pixels>>,
+    /// ページ並べ替え: ドラッグ中の一覧ビューポート bounds（自動スクロールの端判定用）
+    page_drag_bounds: Option<Bounds<Pixels>>,
+    /// ページ並べ替え: ドラッグ中の連続自動スクロールタスクが起動中か
+    page_drag_scrolling: bool,
     /// ページ並べ替え: ページ一覧のスクロール状態（ドラッグ中の端自動スクロール用）
     list_scroll: ScrollHandle,
 }
@@ -823,6 +834,9 @@ impl SpreadWindow {
             recent,
             drag_from: None,
             drop_at: None,
+            page_drag_pos: None,
+            page_drag_bounds: None,
+            page_drag_scrolling: false,
             list_scroll: ScrollHandle::new(),
         }
     }
@@ -4078,6 +4092,16 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
 
     // ---- ページ並べ替え（右パネルのドラッグ&ドロップ）----
 
+    /// ページ並べ替え: ポインタのウィンドウ Y 座標からドロップ位置（0..=ページ数）を計算する。
+    /// 行は固定ピッチ（LIST_ROW_PITCH）で、各行の中央線が「前/後」の境界。
+    /// ScrollHandle.offset() は下スクロールほど負なので、引いてコンテンツ座標へ直す。
+    fn list_drop_at(&self, y: Pixels, bounds: Bounds<Pixels>) -> usize {
+        let off_y: f32 = self.list_scroll.offset().y.into();
+        let content_y = f32::from(y) - f32::from(bounds.top()) - off_y;
+        let at = ((content_y + LIST_ROW_GAP + LIST_ROW_H * 0.5) / LIST_ROW_PITCH).floor();
+        (at.max(0.0) as usize).min(self.page_count())
+    }
+
     /// ドラッグ&ドロップでページを並べ替える。`from` はドラッグ元の行 index、
     /// `at` はドロップ位置（0..=ページ数。「行 at の前」に挿入。ページ数 = 末尾）。
     /// undo 対象外（構造操作。ページ挿入と同じ扱い）。
@@ -4085,6 +4109,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let n = self.page_count();
         self.drop_at = None;
         self.drag_from = None;
+        self.page_drag_pos = None;
+        self.page_drag_bounds = None;
         if from >= n {
             return;
         }
@@ -4824,6 +4850,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.split_sel = None;
         self.drag_from = None;
         self.drop_at = None;
+        self.page_drag_pos = None;
+        self.page_drag_bounds = None;
         self.watermark_mode = WatermarkToolMode::Cutout;
         self.watermark_rect = None;
         self.watermark_crops.clear();
@@ -5613,6 +5641,8 @@ impl Render for SpreadWindow {
                 if (this.drag_from.is_some() || this.drop_at.is_some()) && cx.has_active_drag() {
                     this.drag_from = None;
                     this.drop_at = None;
+                    this.page_drag_pos = None;
+                    this.page_drag_bounds = None;
                     cx.notify();
                 }
             }))
@@ -6015,7 +6045,7 @@ fn menu_separator() -> impl IntoElement {
     div().h(px(1.0)).my_1().mx_2().bg(rgb(0x000000))
 }
 
-/// ページ一覧の右クリック コンテキストメニュー（基準設定 / 凍結・凍結を戻す / 複製 / 削除）。
+/// ページ一覧の右クリック コンテキストメニュー（基準設定 / 前後移動 / 凍結・凍結を戻す / 複製 / 削除）。
 /// `deferred(anchored().position(カーソル位置))` で開く。「凍結」は編集履歴があるページだけ、
 /// 「凍結を戻す」は凍結済みページだけに出る。
 fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
@@ -6040,6 +6070,25 @@ fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         )
         .into_any_element(),
     );
+    // 前後への移動（ドラッグ&ドロップの代替。1 ページだけの移動はメニューで確実にできる）
+    if page > 0 {
+        items.push(
+            menu_item("ctx-move-prev", "1 つ前へ移動", "", cx, move |this, _w, cx| {
+                this.ctx_menu = None;
+                this.do_reorder(page, page - 1, cx);
+            })
+            .into_any_element(),
+        );
+    }
+    if page + 1 < this.page_count() {
+        items.push(
+            menu_item("ctx-move-next", "1 つ後ろへ移動", "", cx, move |this, _w, cx| {
+                this.ctx_menu = None;
+                this.do_reorder(page, page + 2, cx);
+            })
+            .into_any_element(),
+        );
+    }
     if can_unfreeze {
         items.push(menu_separator().into_any_element());
         items.push(
@@ -6819,6 +6868,64 @@ fn fit_dims(iw: u32, ih: u32, max_w: f32, max_h: f32) -> (f32, f32) {
     ((iw as f32 * scale).max(1.0), (ih as f32 * scale).max(1.0))
 }
 
+/// ページ並べ替え: ドラッグ中の連続自動スクロール。ポインタが一覧の上下端ゾーンにある間、
+/// マウス移動の有無に関係なく一定周期でスクロールし、最新ポインタ位置からドロップ位置を
+/// 再計算する（ホイールスクロールへの追従も兼ねる）。ドラッグ終了で抜ける。
+async fn page_drag_autoscroll(this: gpui::WeakEntity<SpreadWindow>, cx: &mut gpui::AsyncApp) {
+    loop {
+        cx.background_executor()
+            .timer(Duration::from_millis(16))
+            .await;
+        let Ok(keep) = this.update(&mut *cx, |this, cx| {
+            if !cx.has_active_drag() || this.drag_from.is_none() {
+                this.page_drag_scrolling = false;
+                this.page_drag_pos = None;
+                this.page_drag_bounds = None;
+                return false;
+            }
+            let (Some(pos), Some(b)) = (this.page_drag_pos, this.page_drag_bounds) else {
+                return true;
+            };
+            // ポインタが一覧の外にある間はスクロールも再計算もしない
+            if !b.contains(&pos) {
+                return true;
+            }
+            let at = this.list_drop_at(pos.y, b);
+            if this.drop_at != Some(at) {
+                this.drop_at = Some(at);
+                cx.notify();
+            }
+            // 端 32px ゾーンで連続スクロール（端に近いほど速い）。offset は下方向ほど負。
+            let handle = this.list_scroll.clone();
+            let off = handle.offset();
+            let off_y: f32 = off.y.into();
+            let max_y: f32 = handle.max_offset().height.into();
+            let y: f32 = pos.y.into();
+            let top: f32 = b.top().into();
+            let bottom: f32 = b.bottom().into();
+            const EDGE: f32 = 32.0;
+            let mut ny = off_y;
+            if y < top + EDGE {
+                let depth = ((top + EDGE - y) / EDGE).clamp(0.0, 1.0);
+                ny = (off_y + (4.0 + 14.0 * depth)).min(0.0);
+            } else if y > bottom - EDGE {
+                let depth = ((y - (bottom - EDGE)) / EDGE).clamp(0.0, 1.0);
+                ny = (off_y - (4.0 + 14.0 * depth)).max(-max_y);
+            }
+            if (ny - off_y).abs() > 0.01 {
+                handle.set_offset(Point::new(off.x, px(ny)));
+                cx.notify();
+            }
+            true
+        }) else {
+            break;
+        };
+        if !keep {
+            break;
+        }
+    }
+}
+
 /// ページ並べ替えのドラッグ&ドロップ: ドラッグ開始時に運ぶデータ。
 /// ゴースト表示に必要な情報をスナップショットする（アプリ状態に触らず描画できるように）。
 #[derive(Clone)]
@@ -6937,8 +7044,8 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         );
     }
 
-    // 全ページのサムネイル一覧（スクロール可能）。ドラッグ中の端自動スクロールと
-    // ドロップ位置の表示は、このコンテナと各サムネイル行の on_drag_move で更新する。
+    // 全ページのサムネイル一覧（スクロール可能）。ドラッグのドロップ判定・端自動スクロールは
+    // このコンテナでまとめて行う（行ごとの判定は隙間や位置線で取りこぼすため）。
     let mut list = div()
         .id("panel-list")
         .flex_1()
@@ -6953,29 +7060,35 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         .track_scroll(&this.list_scroll)
         .on_drag_move::<DragPayload>(cx.listener(
             move |this, ev: &DragMoveEvent<DragPayload>, _w, cx| {
-                // 一覧の上端/下端 24px 以内で自動スクロール（12px/イベント）
-                let b = ev.bounds;
-                let y: f32 = ev.event.position.y.into();
-                let top: f32 = b.top().into();
-                let bottom: f32 = b.bottom().into();
-                let handle = this.list_scroll.clone();
-                let off = handle.offset();
-                let off_y: f32 = off.y.into();
-                let max_y: f32 = handle.max_offset().height.into();
-                const EDGE: f32 = 24.0;
-                const STEP: f32 = 12.0;
-                let mut ny = off_y;
-                if y < top + EDGE {
-                    ny = (off_y - STEP).max(0.0);
-                } else if y > bottom - EDGE {
-                    ny = (off_y + STEP).min(max_y);
+                // drag_move はドラッグ中、登録済みの全要素へホバー判定なしで届く。
+                // 一覧の外ではポインタ位置だけ記録し、判定・スクロールはしない。
+                this.page_drag_pos = Some(ev.event.position);
+                if !ev.bounds.contains(&ev.event.position) {
+                    return;
                 }
-                if (ny - off_y).abs() > 0.01 {
-                    handle.set_offset(Point::new(px(off.x.into()), px(ny)));
+                this.drag_from.get_or_insert(ev.drag(cx).index);
+                this.page_drag_bounds = Some(ev.bounds);
+                let at = this.list_drop_at(ev.event.position.y, ev.bounds);
+                if this.drop_at != Some(at) {
+                    this.drop_at = Some(at);
                     cx.notify();
                 }
+                // 端の連続自動スクロールタスクはドラッグにつき 1 本だけ起動する
+                if !this.page_drag_scrolling {
+                    this.page_drag_scrolling = true;
+                    let weak = cx.entity().downgrade();
+                    App::spawn(cx, async move |cx: &mut gpui::AsyncApp| {
+                        page_drag_autoscroll(weak, cx).await;
+                    })
+                    .detach();
+                }
             },
-        ));
+        ))
+        .on_drop::<DragPayload>(cx.listener(move |this, payload: &DragPayload, _w, cx| {
+            let from = payload.index;
+            let at = this.drop_at.unwrap_or(from);
+            this.do_reorder(from, at, cx);
+        }));
     let current_slot = this.current_slot();
     for i in 0..count {
         let Some(id) = this.page_at(i) else { continue };
@@ -6989,13 +7102,6 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
             format!("p.{}", i + 1)
         });
         let dragging_from_here = this.drag_from == Some(i);
-
-        // ドロップ位置のインジケータ（行 i の前に挿入される場合のみこの行の前に線を引く）
-        if this.drop_at == Some(i) {
-            list = list.child(
-                div().mx_1().h(px(2.0)).rounded_sm().bg(rgb(ACCENT)),
-            );
-        }
 
         let mut thumb_box = div()
             .w(px(THUMB_BOX_W))
@@ -7032,9 +7138,9 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                 BG_CANVAS
             }))
             .opacity(if dragging_from_here { 0.45 } else { 1.0 })
-            // ドラッグ&ドロップ並べ替え: 行を掴んでドラッグするとゴーストが追従し、
-            // 行の上で離すとその位置へ移動する（クリック＝移動はドラッグとの共存で
-            // そのまま効く）。ドラッグ開始は on_drag_move の初回で検知する。
+            // ドラッグ&ドロップ並べ替え: 行を掴んでドラッグするとゴーストが追従する。
+            // ドロップ位置の判定と確定は一覧コンテナ側で行う（隙間や余白で離しても
+            // 取りこぼさない）。クリック＝移動はドラッグとの共存でそのまま効く。
             .on_drag(
                 DragPayload {
                     index: i,
@@ -7048,23 +7154,7 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                     })
                 },
             )
-            .on_drag_move::<DragPayload>(cx.listener(move |this, ev: &DragMoveEvent<DragPayload>, _w, cx| {
-                // 行の上半分 = この行の前に挿入、下半分 = この行の後に挿入
-                this.drag_from.get_or_insert(ev.drag(cx).index);
-                let b = ev.bounds;
-                let half = b.top() + b.size.height * 0.5;
-                let at = if ev.event.position.y < half { i } else { i + 1 };
-                if this.drop_at != Some(at) {
-                    this.drop_at = Some(at);
-                    cx.notify();
-                }
-            }))
-            .on_drop::<DragPayload>(cx.listener(move |this, payload: &DragPayload, _w, cx| {
-                let from = payload.index;
-                let at = this.drop_at.unwrap_or(from);
-                this.do_reorder(from, at, cx);
-            }))
-            // 右クリックでコンテキストメニュー（複製 / 削除）をカーソル位置に開く
+            // 右クリックでコンテキストメニュー（基準 / 前後移動 / 凍結 / 複製 / 削除）をカーソル位置に開く
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                 this.ctx_menu = Some(CtxMenu { page: i, pos: ev.position });
                 this.menu_open = None;
@@ -7098,11 +7188,35 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
             .child(thumb_box)
             .child(div().text_xs().text_color(rgb(FG)).child(label));
         list = list.child(row);
+    }
 
-        // ドロップ位置が一覧末尾（最後の行の後）のときは末尾に線を引く
-        if this.drop_at == Some(count) && i == count - 1 {
+    // ドロップ位置の線: 行間に挿入するとドラッグ中に行がずれて判定が揺れるため、
+    // コンテンツ座標の絶対配置オーバーレイで描く（スクロールコンテナがオフセットを
+    // 適用するので、自動スクロール中も正しい内容位置に留まる）。
+    if let Some(at) = this.drop_at {
+        let line_top = if at == 0 {
+            0.0
+        } else if at >= count {
+            count as f32 * LIST_ROW_PITCH - LIST_ROW_GAP - 2.0
+        } else {
+            at as f32 * LIST_ROW_PITCH - LIST_ROW_GAP * 0.5 - 1.0
+        };
+        // ビューポート外には描かない（bounds はドラッグ中の drag_move で記録済み）
+        let visible = this.page_drag_bounds.map_or(true, |b| {
+            let off_y: f32 = this.list_scroll.offset().y.into();
+            let rel = line_top + off_y;
+            rel >= -2.0 && rel <= f32::from(b.size.height)
+        });
+        if visible {
             list = list.child(
-                div().mx_1().h(px(2.0)).rounded_sm().bg(rgb(ACCENT)),
+                div()
+                    .absolute()
+                    .top(px(line_top))
+                    .left(px(4.0))
+                    .right(px(4.0))
+                    .h(px(2.0))
+                    .rounded_sm()
+                    .bg(rgb(ACCENT)),
             );
         }
     }
