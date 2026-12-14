@@ -1477,6 +1477,10 @@ pub enum CursorStyle {
     /// corresponds to the CSS cursor value `not-allowed`
     OperationNotAllowed,
 
+    /// A cursor indicating that the application is busy (hourglass / wait)
+    /// corresponds to the CSS cursor value `wait`
+    Wait,
+
     /// A cursor indicating that the operation will result in a link
     /// corresponds to the CSS cursor value `alias`
     DragLink,

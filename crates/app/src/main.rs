@@ -13,7 +13,7 @@ use std::sync::mpsc::TryRecvError;
 
 use gpui::{
     actions, anchored, deferred, div, img, AnyElement, App, Application, Bounds, ClickEvent,
-    Context, DragMoveEvent, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton,
+    Context, CursorStyle, DragMoveEvent, FocusHandle, Focusable, KeyBinding, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Point, Pixels,
     Render, RenderImage, ScrollHandle, ScrollWheelEvent, SharedString, TitlebarOptions, Window,
     WindowBounds, WindowOptions, prelude::*, px, rgb, rgba, size,
@@ -360,6 +360,29 @@ struct CropAdjust {
     frame: CropFrame,
     /// ドラッグ開始時のマウス位置（画像 px）
     start: (f32, f32),
+}
+
+/// トリミング枠のハンドル位置に応じたマウスカーソル（角=斜めリサイズ・辺=縦横リサイズ・内側=移動）
+fn crop_handle_cursor(h: CropHandle) -> CursorStyle {
+    match h {
+        // 角 0=左上・2=右下 は nwse、1=右上・3=左下 は nesw
+        CropHandle::Corner(k) => {
+            if k % 2 == 0 {
+                CursorStyle::ResizeUpLeftDownRight
+            } else {
+                CursorStyle::ResizeUpRightDownLeft
+            }
+        }
+        // 辺 0=上・2=下 は ns、1=右・3=左 は ew
+        CropHandle::Edge(k) => {
+            if k % 2 == 0 {
+                CursorStyle::ResizeUpDown
+            } else {
+                CursorStyle::ResizeLeftRight
+            }
+        }
+        CropHandle::Move => CursorStyle::ClosedHand,
+    }
 }
 
 /// 地色統一: フリーハンド範囲の描画中状態（ウィンドウ座標の頂点列）
@@ -3142,6 +3165,32 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             return None;
         }
         None
+    }
+
+    /// キャンバス上のマウスカーソル。処理中は待機（砂時計）、トリミング枠は辺・角でリサイズ／
+    /// 内側で移動、範囲指定系ツール（地色統一・デスキュー・透かし・隙間・スポット）は十字。
+    fn canvas_cursor(&mut self, window: &mut Window) -> CursorStyle {
+        if self.is_processing() {
+            return CursorStyle::Wait;
+        }
+        if self.tool == Tool::Crop {
+            if let Some(adj) = self.crop_adjust {
+                return crop_handle_cursor(adj.handle);
+            }
+            if self.crop.is_some()
+                && let Some(h) = self.crop_handle_at(window.mouse_position(), window)
+            {
+                return crop_handle_cursor(h);
+            }
+            return CursorStyle::Arrow;
+        }
+        if matches!(
+            self.tool,
+            Tool::ColorMatch | Tool::Deskew | Tool::Watermark | Tool::GapFill | Tool::SpotRemove
+        ) {
+            return CursorStyle::Crosshair;
+        }
+        CursorStyle::Arrow
     }
 
     /// ウィンドウ座標 → (ページ index, 画像ピクセル x, y)。ページ外なら None。
@@ -6312,12 +6361,15 @@ fn canvas(
 
     // タイル矩形は canvas_tiles と同一の計算（描画とマウス変換が一致する）
     let tiles = this.canvas_tiles(window);
+    // ツール・トリミング枠・処理状態に応じたマウスカーソル
+    let canvas_cursor = this.canvas_cursor(window);
 
     let mut row = div()
         .relative()
         .flex_1()
         .min_h_0()
         .overflow_hidden()
+        .cursor(canvas_cursor)
         .on_mouse_down(MouseButton::Left, cx.listener(SpreadWindow::canvas_mouse_down))
         .on_mouse_down(MouseButton::Right, cx.listener(SpreadWindow::canvas_right_down))
         .on_mouse_up(MouseButton::Left, cx.listener(SpreadWindow::canvas_mouse_up))
@@ -7088,6 +7140,7 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                 .gap_1()
                 .rounded_sm()
                 .bg(rgb(BG_CANVAS))
+                .cursor_pointer()
                 .on_click(cx.listener(move |this, _ev, _w, cx| this.jump_to(biggest, cx)))
                 .child(img(thumb).w(px(tw)).h(px(th)).object_fit(ObjectFit::Fill))
                 .child(
@@ -7114,14 +7167,18 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         .scrollbar_width(px(6.0))
         .track_scroll(&this.list_scroll)
         .on_drag_move::<DragPayload>(cx.listener(
-            move |this, ev: &DragMoveEvent<DragPayload>, _w, cx| {
+            move |this, ev: &DragMoveEvent<DragPayload>, window, cx| {
                 // drag_move はドラッグ中、登録済みの全要素へホバー判定なしで届く。
                 // 一覧の外ではポインタ位置だけ記録し、判定・スクロールはしない。
                 this.page_drag_pos = Some(ev.event.position);
                 if !ev.bounds.contains(&ev.event.position) {
                     return;
                 }
-                this.drag_from.get_or_insert(ev.drag(cx).index);
+                if this.drag_from.is_none() {
+                    this.drag_from = Some(ev.drag(cx).index);
+                    // ドラッグ中は「掴み中」カーソル（Windows では四方向矢印）
+                    cx.set_active_drag_cursor_style(CursorStyle::ClosedHand, window);
+                }
                 this.page_drag_bounds = Some(ev.bounds);
                 let at = this.list_drop_at(ev.event.position.y, ev.bounds);
                 if this.drop_at != Some(at) {
@@ -7193,6 +7250,7 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                 BG_CANVAS
             }))
             .opacity(if dragging_from_here { 0.45 } else { 1.0 })
+            .cursor_grab()
             // ドラッグ&ドロップ並べ替え: 行を掴んでドラッグするとゴーストが追従する。
             // ドロップ位置の判定と確定は一覧コンテナ側で行う（隙間や余白で離しても
             // 取りこぼさない）。クリック＝移動はドラッグとの共存でそのまま効く。
@@ -9157,6 +9215,7 @@ fn busy_scrim(this: &SpreadWindow, _cx: &mut Context<SpreadWindow>) -> impl Into
     div()
         .id("busy-scrim")
         .occlude()
+        .cursor(CursorStyle::Wait)
         .absolute()
         .left(px(0.0))
         .top(px(0.0))

@@ -1004,6 +1004,8 @@ impl Platform for MacPlatform {
                 CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
                 CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
                 CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
+                // macOS に公開された待機（砂時計）カーソルは無いため矢印で代替する
+                CursorStyle::Wait => msg_send![class!(NSCursor), arrowCursor],
                 CursorStyle::None => unreachable!(),
             };
 
