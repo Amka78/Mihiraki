@@ -26,8 +26,8 @@ use model::export::{
 };
 use model::load::{load_book_from, load_book_from_args};
 use model::deskew::{
-    estimate_horiz_line_y, estimate_horiz_line_y_near, estimate_line_angle, estimate_line_curve,
-    straighten_degrees, ALIGN_SEARCH_BAND,
+    estimate_horiz_line_y, estimate_horiz_line_y_near, estimate_line_angle_with, estimate_line_curve,
+    straighten_degrees_to, DeskewPrecision, LineOrientation, ALIGN_SEARCH_BAND,
 };
 use model::ops::{EditOp, GapFillDir};
 use model::project::{ViewState, is_project_file, load_project, save_project};
@@ -624,6 +624,10 @@ struct SpreadWindow {
     gap_bands: Option<GapBands>,
     /// デスキュー: 角度の指定方法
     deskew_mode: DeskewMode,
+    /// デスキュー: 直線指定で合わせる方位（自動 / 水平 / 垂直）
+    deskew_orient: LineOrientation,
+    /// デスキュー: 直線検出の精度（標準 / 精密 / 最高）
+    deskew_precision: DeskewPrecision,
     /// デスキュー: 直線指定で検出した直線（表示用）
     deskew_line: Option<DeskewLine>,
     /// 縦位置整列: 基準線（基準ページでドラッグして検出。別の本の読み込み・ページ挿入でクリア）
@@ -839,6 +843,8 @@ impl SpreadWindow {
             watermark_preview: None,
             gap_bands: None,
             deskew_mode: DeskewMode::Manual,
+            deskew_orient: LineOrientation::Auto,
+            deskew_precision: DeskewPrecision::Standard,
             deskew_line: None,
             align_ref: None,
             align_detect: None,
@@ -1799,9 +1805,10 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         if img.width() < 2 || img.height() < 2 {
             return;
         }
-        match estimate_line_angle(img, fx0, fy0, fx1, fy1) {
+        let cfg = self.deskew_precision.config(self.deskew_orient);
+        match estimate_line_angle_with(img, fx0, fy0, fx1, fy1, &cfg) {
             Some(angle) => {
-                let fix = straighten_degrees(angle);
+                let fix = straighten_degrees_to(angle, self.deskew_orient);
                 self.deskew_line = Some(DeskewLine {
                     page: drag.page_index,
                     x0: fx0,
@@ -1811,8 +1818,14 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     angle,
                 });
                 self.params.deskew_deg = fix;
+                let orient_label = match self.deskew_orient {
+                    LineOrientation::Auto => "自動",
+                    LineOrientation::Horizontal => "水平",
+                    LineOrientation::Vertical => "垂直",
+                };
                 self.status = Some(format!(
-                    "直線を検出: {angle:.1}° → 補正 {fix:.1}°。「適用」でページ全体を回転"
+                    "直線を検出: {angle:.2}° → 補正 {fix:.2}°（{orient_label}・{}）。「適用」でページ全体を回転",
+                    self.deskew_precision.label()
                 ));
             }
             None => {
@@ -4890,6 +4903,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.color_polys.clear();
         self.gap_bands = None;
         self.deskew_mode = DeskewMode::Manual;
+        self.deskew_orient = LineOrientation::Auto;
+        self.deskew_precision = DeskewPrecision::Standard;
         self.deskew_line = None;
         self.align_ref = None;
         self.align_detect = None;
@@ -7881,6 +7896,52 @@ fn insert_size_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> i
 }
 
 /// パラメータ行（ツール選択中のみ表示）。値調整と適用を行う。
+/// デスキュー「直線を指定」専用の行: 合わせる方位（自動/水平/垂直）と検出精度（標準/精密/最高）。
+/// 変更すると検出済み直線はクリアされ、範囲を再ドラッグして再検出する。
+fn deskew_line_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .h(px(TOOLBAR_PARAM_H))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("方位"))
+        .child(tool_button("dk-or-auto", "自動", this.deskew_orient == LineOrientation::Auto, cx, |this, _ev, _w, cx| {
+            this.deskew_orient = LineOrientation::Auto;
+            this.deskew_line = None;
+            cx.notify();
+        }))
+        .child(tool_button("dk-or-h", "水平", this.deskew_orient == LineOrientation::Horizontal, cx, |this, _ev, _w, cx| {
+            this.deskew_orient = LineOrientation::Horizontal;
+            this.deskew_line = None;
+            cx.notify();
+        }))
+        .child(tool_button("dk-or-v", "垂直", this.deskew_orient == LineOrientation::Vertical, cx, |this, _ev, _w, cx| {
+            this.deskew_orient = LineOrientation::Vertical;
+            this.deskew_line = None;
+            cx.notify();
+        }))
+        .child(div().w(px(10.0)))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("精度"))
+        .child(tool_button("dk-pr-std", "標準", this.deskew_precision == DeskewPrecision::Standard, cx, |this, _ev, _w, cx| {
+            this.deskew_precision = DeskewPrecision::Standard;
+            this.deskew_line = None;
+            cx.notify();
+        }))
+        .child(tool_button("dk-pr-fine", "精密", this.deskew_precision == DeskewPrecision::Fine, cx, |this, _ev, _w, cx| {
+            this.deskew_precision = DeskewPrecision::Fine;
+            this.deskew_line = None;
+            cx.notify();
+        }))
+        .child(tool_button("dk-pr-ultra", "最高", this.deskew_precision == DeskewPrecision::Ultra, cx, |this, _ev, _w, cx| {
+            this.deskew_precision = DeskewPrecision::Ultra;
+            this.deskew_line = None;
+            cx.notify();
+        }))
+        .child(div().text_xs().text_color(rgb(FG_DIM)).child("標準=1° / 精密=0.25° / 最高=0.1°（最高は重い）"))
+}
+
 fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     // 地色統一は「範囲の形」行 + 状態行、透かし除去は「モード」行 + 状態行の 2 行構成
     let mut bar = div().flex().flex_col();
@@ -7890,6 +7951,8 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
         bar = bar.child(watermark_mode_row(this, cx));
     } else if this.tool == Tool::Insert {
         bar = bar.child(insert_size_row(this, cx));
+    } else if this.tool == Tool::Deskew && this.deskew_mode == DeskewMode::LineRect {
+        bar = bar.child(deskew_line_row(this, cx));
     }
 
     let mut row = div()
@@ -7934,7 +7997,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                 .child(div().text_xs().text_color(rgb(FG_DIM)).child("角度"))
                 .child(stepper("dk-m1", "−1°", ParamNudge::Deskew(-1.0), cx))
                 .child(stepper("dk-m01", "−0.1°", ParamNudge::Deskew(-0.1), cx))
-                .child(param_value(format!("{:.1}°", this.params.deskew_deg)))
+                .child(param_value(format!("{:.2}°", this.params.deskew_deg)))
                 .child(stepper("dk-p01", "+0.1°", ParamNudge::Deskew(0.1), cx))
                 .child(stepper("dk-p1", "+1°", ParamNudge::Deskew(1.0), cx))
                 .child(div().w(px(10.0)))
@@ -7955,7 +8018,7 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     Some(l) => div()
                         .text_xs()
                         .text_color(rgb(0x3fb950))
-                        .child(format!("検出: {:.1}°", l.angle))
+                        .child(format!("検出: {:.2}°", l.angle))
                         .into_any_element(),
                     None => div()
                         .text_xs()

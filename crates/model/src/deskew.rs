@@ -21,6 +21,63 @@ const MIN_VOTE_FRACTION: f32 = 0.30;
 const CANNY_LOW: f32 = 40.0;
 const CANNY_HIGH: f32 = 120.0;
 
+/// 直線検出で合わせる方位。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LineOrientation {
+    /// 検出した最も強い直線を、水平・垂直のうち近い方へ合わせる（既定）
+    Auto,
+    /// 水平線 Only を検出し、水平（0°/180°）へ合わせる
+    Horizontal,
+    /// 垂直線 Only を検出し、垂直（90°）へ合わせる
+    Vertical,
+}
+
+/// 直線検出の精度プリセット。高いほど角度分辨能が上がるが処理は重くなる。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DeskewPrecision {
+    /// 標準: 角度ビン 180（1°）・最大辺 512px・補間なし
+    Standard,
+    /// 精密: 角度ビン 720（0.25°）・最大辺 512px・サブビン補間あり
+    Fine,
+    /// 最高: 角度ビン 1800（0.1°）・最大辺 1024px・サブビン補間あり（重い）
+    Ultra,
+}
+
+/// 直線検出のパラメータ（角度ビン数・縮小上限・サブビン補間・方位）。
+#[derive(Clone, Copy)]
+pub struct LineDetectConfig {
+    pub angle_bins: u32,
+    pub max_edge: u32,
+    pub interpolate: bool,
+    pub orientation: LineOrientation,
+}
+
+impl DeskewPrecision {
+    /// 精度プリセットと方位から検出パラメータを作る。
+    pub fn config(self, orientation: LineOrientation) -> LineDetectConfig {
+        let (angle_bins, max_edge, interpolate) = match self {
+            DeskewPrecision::Standard => (180, ESTIMATE_MAX_EDGE, false),
+            DeskewPrecision::Fine => (720, ESTIMATE_MAX_EDGE, true),
+            DeskewPrecision::Ultra => (1800, 1024, true),
+        };
+        LineDetectConfig {
+            angle_bins,
+            max_edge,
+            interpolate,
+            orientation,
+        }
+    }
+
+    /// UI 表示用のラベル。
+    pub fn label(self) -> &'static str {
+        match self {
+            DeskewPrecision::Standard => "標準",
+            DeskewPrecision::Fine => "精密",
+            DeskewPrecision::Ultra => "最高",
+        }
+    }
+}
+
 /// 指定矩形（正規化座標 x0,y0-x1,y1）内の最も強い直線の角度を返す。
 ///
 /// 角度は「x 軸（右方向）から時計回り」の 0..180 度（imageproc の Hough と同じ流儀。
@@ -32,11 +89,28 @@ pub fn estimate_line_angle(
     x1: f32,
     y1: f32,
 ) -> Option<f32> {
-    let (small, _, _, _) = scaled_crop(img, x0, y0, x1, y1)?;
-    let (best_m, _, _) = hough_best_line(&small, false)?;
-    // Hough の角度ビンは「線の法線」の角度（r = x cosθ + y sinθ が一定になる向き）。
-    // 直線の向き（x 軸から時計回り）は法線 + 90°（0..180 に正規化）。
-    Some((best_m as f32 + 90.0).rem_euclid(180.0))
+    estimate_line_angle_with(
+        img,
+        x0,
+        y0,
+        x1,
+        y1,
+        &DeskewPrecision::Standard.config(LineOrientation::Auto),
+    )
+}
+
+/// 精度・方位を指定して直線角度を検出する（[`estimate_line_angle`] の設定版）。
+/// サブビン補間により角度ビン未満の小数角度を返せる。
+pub fn estimate_line_angle_with(
+    img: &DynamicImage,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    cfg: &LineDetectConfig,
+) -> Option<f32> {
+    let (small, _, _, _) = scaled_crop_max(img, x0, y0, x1, y1, cfg.max_edge)?;
+    hough_line_angle(&small, cfg)
 }
 
 /// 指定矩形（正規化座標 x0,y0-x1,y1）内の最も強い「ほぼ水平」な直線の縦位置を返す。
@@ -316,6 +390,18 @@ fn scaled_crop(
     x1: f32,
     y1: f32,
 ) -> Option<(GrayImage, u32, u32, f32)> {
+    scaled_crop_max(img, x0, y0, x1, y1, ESTIMATE_MAX_EDGE)
+}
+
+/// [`scaled_crop`] の縮小上限指定版。
+fn scaled_crop_max(
+    img: &DynamicImage,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    max_edge: u32,
+) -> Option<(GrayImage, u32, u32, f32)> {
     let (iw, ih) = (img.width(), img.height());
     if iw < 2 || ih < 2 {
         return None;
@@ -333,7 +419,7 @@ fn scaled_crop(
     }
     let crop = img.crop_imm(px0, py0, cw, ch);
     // 高速化のため最大辺まで縮小してから処理する
-    let scale = (cw.max(ch) as f32 / ESTIMATE_MAX_EDGE as f32).max(1.0);
+    let scale = (cw.max(ch) as f32 / max_edge.max(1) as f32).max(1.0);
     let (sw, sh) = (
         ((cw as f32 / scale) as u32).max(1),
         ((ch as f32 / scale) as u32).max(1),
@@ -342,21 +428,26 @@ fn scaled_crop(
     Some((small.to_luma8(), px0, py0, scale))
 }
 
-/// Hough 変換で最も強い直線を探す共通コア。(法線角度ビン 0..180, 距離ビン, rmax) を返す。
-/// horiz_only のときは法線角度 75..=105°（直線の向きが水平 ±15°）のビンだけを採用する。
-fn hough_best_line(gray: &GrayImage, horiz_only: bool) -> Option<(usize, u32, u32)> {
-    // Canny でエッジを検出
+/// Hough 変換で最も強い直線の角度（x 軸から時計回り 0..180°）を返す設定版コア。
+///
+/// 角度ビンは `cfg.angle_bins` 個（180 なら 1°・720 なら 0.25°・1800 なら 0.1°）。
+/// 方位でビン帯を限定する: 水平 = 法線 90°±15°・垂直 = 法線 0°/180°±15°・自動 = 全ビン。
+/// `cfg.interpolate` のときは最大ビンの前後投票から放物線補間で小数ビンを推定し、
+/// ビン刻み未満の角度を返す。エッジ不足・最大票が閾値未満なら None。
+fn hough_line_angle(gray: &GrayImage, cfg: &LineDetectConfig) -> Option<f32> {
     let edges = imageproc::edges::canny(gray, CANNY_LOW, CANNY_HIGH);
     let (w, h) = edges.dimensions();
     let rmax = ((w * w + h * h) as f64).sqrt() as u32;
+    let bins = cfg.angle_bins.max(2) as usize;
+    let deg_per_bin = 180.0 / bins as f32;
 
-    // 2D Hough accumulator（角度 180 ビン × 距離 2*rmax+1 ビン）。距離は
+    // 2D Hough accumulator（角度 bins ビン × 距離 2*rmax+1 ビン）。距離は
     // imageproc と同じ式（r = x cosθ + y sinθ、原点は画像左上）。
     let acc_w = 2 * rmax + 1;
-    let mut acc = vec![0u32; (acc_w * 180) as usize];
+    let mut acc = vec![0u32; acc_w as usize * bins];
     let mut edge_count = 0u32;
-    let lut: Vec<(f32, f32)> = (0..180)
-        .map(|deg| (deg as f32).to_radians())
+    let lut: Vec<(f32, f32)> = (0..bins)
+        .map(|i| (i as f32 * deg_per_bin).to_radians())
         .map(f32::sin_cos)
         .collect();
     for y in 0..h {
@@ -367,7 +458,7 @@ fn hough_best_line(gray: &GrayImage, horiz_only: bool) -> Option<(usize, u32, u3
                     let r = (x as f32) * c + (y as f32) * s;
                     let d = r as i32 + rmax as i32;
                     if d >= 0 && d <= 2 * rmax as i32 {
-                        acc[(d as usize) * 180 + m] += 1;
+                        acc[d as usize * bins + m] += 1;
                     }
                 }
             }
@@ -376,14 +467,24 @@ fn hough_best_line(gray: &GrayImage, horiz_only: bool) -> Option<(usize, u32, u3
     if edge_count < MIN_EDGE_PIXELS {
         return None;
     }
-    // 最大票のセルを採用（horiz_only は水平 ±15° の法線ビンに限定）
-    let m_range = if horiz_only { 75..=105 } else { 0..=179 };
+    // 方位で許可する法線角度ビン（法線 = 直線の向き - 90°）
+    let allowed = |m: usize| -> bool {
+        let normal = m as f32 * deg_per_bin;
+        match cfg.orientation {
+            LineOrientation::Auto => true,
+            LineOrientation::Horizontal => (75.0..=105.0).contains(&normal),
+            LineOrientation::Vertical => normal <= 15.0 || normal >= 165.0,
+        }
+    };
     let mut best_m = 0usize;
     let mut best_d = 0u32;
     let mut best_vote = 0u32;
-    for m in m_range {
+    for m in 0..bins {
+        if !allowed(m) {
+            continue;
+        }
         for d in 0..acc_w {
-            let v = acc[(d as usize) * 180 + m];
+            let v = acc[d as usize * bins + m];
             if v > best_vote {
                 best_vote = v;
                 best_m = m;
@@ -395,7 +496,21 @@ fn hough_best_line(gray: &GrayImage, horiz_only: bool) -> Option<(usize, u32, u3
     if best_vote < min_vote {
         return None;
     }
-    Some((best_m, best_d, rmax))
+    // サブビン補間: 最大ビンの前後（角度方向）の投票数から放物線の頂点を推定する。
+    // 頂点偏移 δ = 0.5 (v_prev - v_next) / (v_prev - 2 v_cur + v_next)、[-0.5, 0.5] にクランプ。
+    let mut frac_m = best_m as f32;
+    if cfg.interpolate {
+        let prev = acc[best_d as usize * bins + (best_m + bins - 1) % bins] as f64;
+        let next = acc[best_d as usize * bins + (best_m + 1) % bins] as f64;
+        let cur = best_vote as f64;
+        let denom = prev - 2.0 * cur + next;
+        if denom.abs() > 1e-9 {
+            let delta = (0.5 * (prev - next) / denom).clamp(-0.5, 0.5);
+            frac_m += delta as f32;
+        }
+    }
+    // 法線角度 → 直線の向き（+90°）
+    Some((frac_m * deg_per_bin + 90.0).rem_euclid(180.0))
 }
 
 /// ほぼ水平（法線角度 75..=105° = 直線の向きが水平 ±15°）な直線のピークを
@@ -485,6 +600,25 @@ pub fn straighten_degrees(line_angle: f32) -> f64 {
     }
 }
 
+/// 直線の角度を指定した方位へ合わせる回転角度（度）を返す。
+/// `Auto` は [`straighten_degrees`]（近い方位）・`Horizontal` は水平・`Vertical` は垂直へ。
+pub fn straighten_degrees_to(line_angle: f32, target: LineOrientation) -> f64 {
+    let theta = (line_angle as f64).rem_euclid(180.0);
+    let dh = if theta <= 90.0 { -theta } else { 180.0 - theta };
+    let dv = 90.0 - theta;
+    match target {
+        LineOrientation::Auto => {
+            if dh.abs() <= dv.abs() {
+                dh
+            } else {
+                dv
+            }
+        }
+        LineOrientation::Horizontal => dh,
+        LineOrientation::Vertical => dv,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -568,6 +702,96 @@ mod tests {
         // 境界（45/135）は水平・垂直どちらでも差がない → 水平側
         assert!((straighten_degrees(45.0) - (-45.0)).abs() < 1e-3);
         assert!((straighten_degrees(135.0) - 45.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn straighten_to_explicit_orientation() {
+        // 88° の線: 垂直へは +2°・水平へは -88°・自動は近い垂直（+2°）
+        assert!((straighten_degrees_to(88.0, LineOrientation::Vertical) - 2.0).abs() < 1e-3);
+        assert!((straighten_degrees_to(88.0, LineOrientation::Horizontal) - (-88.0)).abs() < 1e-3);
+        assert!((straighten_degrees_to(88.0, LineOrientation::Auto) - 2.0).abs() < 1e-3);
+        // 5° の線: 水平へは -5°・垂直へは +85°
+        assert!((straighten_degrees_to(5.0, LineOrientation::Horizontal) - (-5.0)).abs() < 1e-3);
+        assert!((straighten_degrees_to(5.0, LineOrientation::Vertical) - 85.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn vertical_orientation_picks_vertical_over_stronger_horizontal() {
+        // 強い水平線（全幅）とやや弱い垂直線（88°・全高）が共存する画像。
+        // 自動では水平線が勝つが、垂直指定では垂直線（≈88°）を検出する。
+        let mut img = line_at(500, 360, 88.0);
+        if let DynamicImage::ImageRgb8(buf) = &mut img {
+            draw_line_segment_mut(buf, (10.0, 180.0), (490.0, 180.0), Rgb([0u8, 0, 0]));
+        }
+        let auto = estimate_line_angle(&img, 0.0, 0.0, 1.0, 1.0).unwrap();
+        assert!(auto <= 3.0 || auto >= 177.0, "auto should be horizontal, got {auto}");
+        let vert = estimate_line_angle_with(
+            &img,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            &DeskewPrecision::Fine.config(LineOrientation::Vertical),
+        )
+        .unwrap();
+        assert!((vert - 88.0).abs() <= 2.0, "vertical got {vert}");
+        let fix = straighten_degrees_to(vert, LineOrientation::Vertical);
+        assert!((fix - 2.0).abs() <= 2.0, "fix {fix}");
+    }
+
+    #[test]
+    fn horizontal_orientation_rejects_vertical_only() {
+        // 垂直線だけの画像: 水平指定では検出なし・垂直指定では検出あり
+        let img = line_at(500, 360, 90.0);
+        assert!(estimate_line_angle_with(
+            &img,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            &DeskewPrecision::Standard.config(LineOrientation::Horizontal),
+        )
+        .is_none());
+        let v = estimate_line_angle_with(
+            &img,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            &DeskewPrecision::Standard.config(LineOrientation::Vertical),
+        )
+        .unwrap();
+        assert!((v - 90.0).abs() <= 2.0, "got {v}");
+    }
+
+    #[test]
+    fn fine_precision_resolves_subdegree_angle() {
+        // 3.6° の線: 標準（1° ビン）は整数へ量子化、精密（0.25° + 補間）は真値に近い
+        let img = line_at(600, 400, 3.6);
+        let std = estimate_line_angle_with(
+            &img,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            &DeskewPrecision::Standard.config(LineOrientation::Auto),
+        )
+        .unwrap();
+        let fine = estimate_line_angle_with(
+            &img,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            &DeskewPrecision::Fine.config(LineOrientation::Auto),
+        )
+        .unwrap();
+        assert!((std - 3.6).abs() <= 1.0, "std {std}");
+        assert!((fine - 3.6).abs() <= 0.5, "fine {fine}");
+        assert!(
+            (fine - 3.6).abs() < (std - 3.6).abs(),
+            "fine {fine} should be closer than std {std}"
+        );
     }
 
     #[test]
