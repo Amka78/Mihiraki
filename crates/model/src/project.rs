@@ -86,6 +86,14 @@ pub struct ViewState {
     /// 見開きの左右反転（表示のみ。旧 .miho には無いので default false）
     #[serde(default)]
     pub flip_spread: bool,
+    /// 拡大モードの倍率（%。fit = "Zoom" のときに使う。旧 .miho には無いので default 150）
+    #[serde(default = "default_zoom_pct")]
+    pub zoom_pct: u32,
+}
+
+/// 拡大倍率の既定（%）。旧 .miho 復元時のフォールバック。
+fn default_zoom_pct() -> u32 {
+    150
 }
 
 #[derive(Serialize, Deserialize)]
@@ -330,6 +338,7 @@ mod tests {
             fit: "ActualSize".to_string(),
             basis: None,
             flip_spread: true,
+            zoom_pct: 150,
         };
 
         let dir = tempfile::tempdir().unwrap();

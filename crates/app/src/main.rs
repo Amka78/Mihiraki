@@ -177,6 +177,8 @@ enum ImageFitMode {
     FitWindow,
     /// 原寸大（1 画像ピクセル = 1 ディスプレイピクセル）
     ActualSize,
+    /// 拡大（zoom_pct % の共通倍率。100% 超でも拡大表示でき、はみ出しはスクロールでパン）
+    Zoom,
 }
 
 /// パラメータ付き操作の現在値
@@ -459,6 +461,11 @@ const CANVAS_PAD: f32 = 8.0;
 const TILE_GAP: f32 = 0.0;
 /// 右サイドパネル（ページ一覧）の幅
 const PANEL_W: f32 = 184.0;
+/// 拡大モードの倍率（%）: 既定・最小・最大・刻み
+const ZOOM_DEFAULT: u32 = 150;
+const ZOOM_MIN: u32 = 25;
+const ZOOM_MAX: u32 = 400;
+const ZOOM_STEP: u32 = 25;
 /// パネル内サムネイルの縮小キャッシュ上限（モデルの render_thumb に渡す）
 const THUMB_MAX_W: u32 = 160;
 const THUMB_MAX_H: u32 = 240;
@@ -614,6 +621,8 @@ struct SpreadWindow {
     selected: Option<usize>,
     /// 画像の表示方法
     fit_mode: ImageFitMode,
+    /// 拡大モードの倍率（%。ImageFitMode::Zoom のときに使う）
+    zoom_pct: u32,
     /// フィットの縮小基準ページ（None = 自動: 縦が最も大きいページ）
     fit_basis: Option<usize>,
     /// 直前の操作結果の表示メッセージ
@@ -817,6 +826,7 @@ impl SpreadWindow {
             help_panel: false,
             selected: None,
             fit_mode: ImageFitMode::FitWindow,
+            zoom_pct: ZOOM_DEFAULT,
             fit_basis: None,
             status: None,
             export_format: ExportFormat::Cbz,
@@ -968,11 +978,12 @@ impl SpreadWindow {
         Some(image)
     }
 
-    /// フィット表示の全ページ共通スケール（原寸モードは 1.0）。
-    /// 基準ページ（指定 or 縦最大）がタイル 1 枚分の高さに収まる倍率。拡大はしない。
+    /// 表示の全ページ共通スケール（原寸モードは 1.0・拡大モードは zoom_pct/100）。
+    /// フィットは基準ページ（指定 or 縦最大）がタイル 1 枚分の高さに収まる倍率。拡大はしない。
     fn display_scale(&mut self, window: &mut Window) -> f32 {
         match self.fit_mode {
             ImageFitMode::ActualSize => 1.0,
+            ImageFitMode::Zoom => (self.zoom_pct as f32 / 100.0).max(0.01),
             ImageFitMode::FitWindow => {
                 let count = self.page_count();
                 if count == 0 {
@@ -4799,6 +4810,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 };
                 self.mode = ViewMode::Spread;
                 self.fit_mode = ImageFitMode::FitWindow;
+                self.zoom_pct = ZOOM_DEFAULT;
                 self.fit_basis = None;
                 self.offset = 0;
                 let message = format!("p.1〜{} を読み込み: {}", self.page_count(), path.display());
@@ -4885,6 +4897,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     fn apply_view(&mut self, view: Option<&ViewState>) {
         self.mode = ViewMode::Spread;
         self.fit_mode = ImageFitMode::FitWindow;
+        self.zoom_pct = ZOOM_DEFAULT;
         self.fit_basis = None;
         self.offset = 0;
         self.scroll_x = 0.0;
@@ -4898,6 +4911,9 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             };
             if v.fit == "ActualSize" {
                 self.fit_mode = ImageFitMode::ActualSize;
+            } else if v.fit == "Zoom" {
+                self.fit_mode = ImageFitMode::Zoom;
+                self.zoom_pct = v.zoom_pct.clamp(ZOOM_MIN, ZOOM_MAX);
             }
             let slots = self.slot_count();
             self.offset = v.offset.min(slots.saturating_sub(1));
@@ -4931,9 +4947,11 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             fit: match self.fit_mode {
                 ImageFitMode::FitWindow => "FitWindow".to_string(),
                 ImageFitMode::ActualSize => "ActualSize".to_string(),
+                ImageFitMode::Zoom => "Zoom".to_string(),
             },
             basis: self.fit_basis,
             flip_spread: self.flip_spread,
+            zoom_pct: self.zoom_pct,
         };
         let Some(path) = self.save_path() else {
             self.status = Some("保存先が決まりません（本を読み込んでください）".to_string());
@@ -5083,12 +5101,19 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         if self.path_input_active || self.is_processing() {
             return;
         }
-        self.fit_mode = if self.fit_mode == ImageFitMode::FitWindow {
-            self.status = Some("表示: 原寸大（共通スケールなし）".to_string());
-            ImageFitMode::ActualSize
-        } else {
-            self.status = Some("表示: ウインドウに合わせて縮小".to_string());
-            ImageFitMode::FitWindow
+        self.fit_mode = match self.fit_mode {
+            ImageFitMode::FitWindow => {
+                self.status = Some("表示: 原寸大（共通スケールなし）".to_string());
+                ImageFitMode::ActualSize
+            }
+            ImageFitMode::ActualSize => {
+                self.status = Some(format!("表示: 拡大（{}%）", self.zoom_pct));
+                ImageFitMode::Zoom
+            }
+            ImageFitMode::Zoom => {
+                self.status = Some("表示: ウインドウに合わせて縮小".to_string());
+                ImageFitMode::FitWindow
+            }
         };
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
@@ -5992,8 +6017,9 @@ fn menu_panel(
                 _ => "単独表示",
             };
             let fit_label = match this.fit_mode {
-                ImageFitMode::FitWindow => "フィット: ウィンドウ",
-                ImageFitMode::ActualSize => "フィット: 原寸大",
+                ImageFitMode::FitWindow => "フィット: ウィンドウ".to_string(),
+                ImageFitMode::ActualSize => "フィット: 原寸大".to_string(),
+                ImageFitMode::Zoom => format!("フィット: 拡大（{}%）", this.zoom_pct),
             };
             panel = panel
                 .child(menu_item("mi-single", single_label, "S", cx, |this, w, cx| {
@@ -6189,7 +6215,7 @@ fn help_dialog(cx: &mut Context<SpreadWindow>) -> impl IntoElement {
         ("開く / 保存 / 書き出し", "Ctrl+O / Ctrl+S / Ctrl+E"),
         ("元に戻す / やり直し", "U / Shift+U"),
         ("単独表示（選択ページ）", "S"),
-        ("フィット切替", "F"),
+        ("フィット/原寸/拡大切替", "F"),
         ("表示モード切替", "V"),
         ("右回転 / 左回転", "R / L"),
         ("終了", "Ctrl+Q"),
@@ -7398,7 +7424,7 @@ fn footer() -> impl IntoElement {
             div()
                 .text_xs()
                 .text_color(rgb(FG_DIM))
-                .child("←/→・PgUp/PgDn・Space: ページ | V: 見開き/単ページ | S: 単独表示 | F: フィット/原寸 | U/Shift+U: undo/redo | Ctrl+Q: 終了"),
+                .child("←/→・PgUp/PgDn・Space: ページ | V: 見開き/単ページ | S: 単独表示 | F: フィット/原寸/拡大 | U/Shift+U: undo/redo | Ctrl+Q: 終了"),
         )
         .child(div().text_xs().text_color(rgb(FG_DIM)).child("GPUI"))
 }
@@ -8472,14 +8498,17 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
     bar.child(row).into_any_element()
 }
 
-/// 表示方法（フィット / 原寸）と縮小基準ページの状態表示。
+/// 表示方法（フィット / 原寸 / 拡大）と縮小基準ページの状態表示。
+/// 拡大選択時は倍率ステッパー（−/+）をinline表示する。
 /// 基準ページの設定はページ一覧の右クリック コンテキストメニュー（「このページを基準」）から行う。
 fn display_control(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     let basis_text = match this.fit_basis {
         Some(b) => format!("基準: p.{}", b + 1),
         None => "基準: 自動（縦最大）".to_string(),
     };
-    div()
+    let zoom_active = this.fit_mode == ImageFitMode::Zoom;
+    let zoom_pct = this.zoom_pct;
+    let mut row = div()
         .flex()
         .flex_row()
         .items_center()
@@ -8507,7 +8536,32 @@ fn display_control(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> i
                 cx.notify();
             },
         ))
-        .child(div().text_xs().text_color(rgb(FG_DIM)).child(basis_text))
+        .child(tool_button(
+            "zoom-mode",
+            "拡大",
+            zoom_active,
+            cx,
+            |this, _ev, _w, cx| {
+                this.fit_mode = ImageFitMode::Zoom;
+                this.status = Some(format!("表示: 拡大（{}%）", this.zoom_pct));
+                cx.notify();
+            },
+        ));
+    if zoom_active {
+        row = row
+            .child(tool_button("zoom-minus", "−", false, cx, |this, _ev, _w, cx| {
+                this.zoom_pct = this.zoom_pct.saturating_sub(ZOOM_STEP).max(ZOOM_MIN);
+                this.status = Some(format!("表示: 拡大（{}%）", this.zoom_pct));
+                cx.notify();
+            }))
+            .child(div().text_xs().text_color(rgb(FG)).child(format!("{}%", zoom_pct)))
+            .child(tool_button("zoom-plus", "＋", false, cx, |this, _ev, _w, cx| {
+                this.zoom_pct = (this.zoom_pct + ZOOM_STEP).min(ZOOM_MAX);
+                this.status = Some(format!("表示: 拡大（{}%）", this.zoom_pct));
+                cx.notify();
+            }));
+    }
+    row.child(div().text_xs().text_color(rgb(FG_DIM)).child(basis_text))
 }
 
 /// 編集ツールバー: 表示・ツール（+ 編集行・パラメータ行）。
