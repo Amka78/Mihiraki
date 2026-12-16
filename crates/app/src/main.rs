@@ -4908,7 +4908,15 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     /// 焼き込み前の状態（元画像・バイト列・履歴）はページ内に保持され、「凍結を戻す」で復元できる。
     /// 焼き込み計算はバックグラウンドで行う（書き出しと同じ方式）。実行中に編集されたページは
     /// 上書きを避けるためスキップして報告する。
+    /// 対象は適用範囲（表示中/左/右）のページ。チェックしたページの一括凍結は
+    /// ページ一覧の右クリックメニュー（`do_freeze_targets`）から行う。
     fn do_freeze(&mut self, cx: &mut Context<SpreadWindow>) {
+        let targets = self.scope_indices();
+        self.do_freeze_targets(targets, cx);
+    }
+
+    /// 凍結の実処理。対象ページ index 列（適用範囲 / 右クリックのチェック一括）を受け取る。
+    fn do_freeze_targets(&mut self, targets: Vec<usize>, cx: &mut Context<SpreadWindow>) {
         if matches!(self.freeze_state, FreezeState::Running(_)) {
             return;
         }
@@ -4917,8 +4925,6 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         }
-        // チェック ON ページを対象にする（一括適用対象と同じ）
-        let targets = self.checked_indices();
         let has_work = targets
             .iter()
             .any(|&i| self.book.pages().get(i).is_some_and(|p| p.can_freeze()));
@@ -4961,12 +4967,18 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     /// 「凍結を戻す」ボタン。適用範囲内の各ページの最後の凍結を取り消し、焼き込み前の
     /// （元画像・バイト列・履歴）を完全復元する。履歴も戻るため凍結前の undo も再び使える。
     fn do_unfreeze(&mut self, cx: &mut Context<SpreadWindow>) {
+        let targets = self.scope_indices();
+        self.do_unfreeze_targets(targets, cx);
+    }
+
+    /// 凍結を戻す実処理。対象ページ index 列（適用範囲 / 右クリックのチェック一括）を受け取る。
+    fn do_unfreeze_targets(&mut self, targets: Vec<usize>, cx: &mut Context<SpreadWindow>) {
         if matches!(self.freeze_state, FreezeState::Running(_)) {
             return;
         }
         let mut restored = 0;
         let mut restored_pages: Vec<usize> = Vec::new();
-        for i in self.checked_indices() {
+        for i in targets {
             let Some(id) = self.page_at(i) else { continue };
             if self.book.page_mut(id).is_some_and(|p| p.unfreeze()) {
                 restored += 1;
@@ -6359,7 +6371,8 @@ fn menu_separator() -> impl IntoElement {
 
 /// ページ一覧の右クリック コンテキストメニュー（基準設定 / 前後・先頭・末尾移動 / 凍結・凍結を戻す / 複製 / 削除）。
 /// `deferred(anchored().position(カーソル位置))` で開く。「凍結」は編集履歴があるページだけ、
-/// 「凍結を戻す」は凍結済みページだけに出る。
+/// 「凍結を戻す」は凍結済みページだけに出る。チェックしたページがあるときは
+/// 「チェックした N ページを凍結 / の凍結を戻す」（一括）も出す。
 fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     let page = this.ctx_menu.map(|m| m.page).unwrap_or(0);
     let is_basis = this.fit_basis == Some(page);
@@ -6369,6 +6382,21 @@ fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
         .get(page)
         .is_some_and(|p| p.can_freeze() && !p.is_frozen());
     let can_unfreeze = this.book.pages().get(page).is_some_and(|p| p.can_unfreeze());
+    // チェックしたページの一括凍結 / 凍結を戻す（普段は適用範囲だが、まとめて確定したいとき用）
+    let checked = this.checked_indices();
+    let checked_freezable = checked
+        .iter()
+        .filter(|&&i| {
+            this.book
+                .pages()
+                .get(i)
+                .is_some_and(|p| p.can_freeze() && !p.is_frozen())
+        })
+        .count();
+    let checked_frozen = checked
+        .iter()
+        .filter(|&&i| this.book.pages().get(i).is_some_and(|p| p.can_unfreeze()))
+        .count();
     let mut items: Vec<AnyElement> = Vec::new();
     items.push(
         menu_item(
@@ -6430,6 +6458,42 @@ fn ctx_menu_panel(this: &SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
             menu_item("ctx-freeze", format!("凍結（p.{}）", page + 1), "", cx, move |this, _w, cx| {
                 this.freeze_one(page, cx);
             })
+            .into_any_element(),
+        );
+    }
+    // チェックしたページをまとめて凍結 / 凍結を戻す
+    if checked_freezable > 0 || checked_frozen > 0 {
+        items.push(menu_separator().into_any_element());
+    }
+    if checked_freezable > 0 {
+        items.push(
+            menu_item(
+                "ctx-freeze-checked",
+                format!("チェックした {checked_freezable} ページを凍結"),
+                "",
+                cx,
+                move |this, _w, cx| {
+                    this.ctx_menu = None;
+                    let targets = this.checked_indices();
+                    this.do_freeze_targets(targets, cx);
+                },
+            )
+            .into_any_element(),
+        );
+    }
+    if checked_frozen > 0 {
+        items.push(
+            menu_item(
+                "ctx-unfreeze-checked",
+                format!("チェックした {checked_frozen} ページの凍結を戻す"),
+                "",
+                cx,
+                move |this, _w, cx| {
+                    this.ctx_menu = None;
+                    let targets = this.checked_indices();
+                    this.do_unfreeze_targets(targets, cx);
+                },
+            )
             .into_any_element(),
         );
     }
@@ -7512,7 +7576,7 @@ fn side_panel(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl I
                     })
                 },
             )
-            // 右クリックでコンテキストメニュー（基準 / 前後移動 / 凍結 / 複製 / 削除）をカーソル位置に開く
+            // 右クリックでコンテキストメニュー（基準 / 前後移動 / 凍結・チェック一括凍結 / 複製 / 削除）をカーソル位置に開く
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                 this.ctx_menu = Some(CtxMenu { page: i, pos: ev.position });
                 this.menu_open = None;
@@ -7861,7 +7925,8 @@ fn format_size(bytes: usize) -> String {
 }
 
 /// 編集行: 適用範囲（左/右/表示中、単ページ表示中は左/右を非表示）+ 凍結 / 凍結を戻す。
-/// 凍結は右パネルでチェックしたページに一括適用する（実行中は無効化・進捗を右端に表示）。
+/// 凍結・凍結を戻すは適用範囲のページに適用する（実行中は無効化・進捗を右端に表示）。
+/// チェックしたページの一括凍結はページ一覧の右クリックメニューから行う。
 fn edit_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl IntoElement {
     // 「左」「右」の適用範囲は見開き系（見開き・表紙のみ単独）のときだけ意味を持つ
     let in_spread = matches!(this.mode, ViewMode::Spread | ViewMode::CoverSingle);
@@ -7923,7 +7988,7 @@ fn edit_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl Int
         FreezeState::Idle => div()
             .text_xs()
             .text_color(rgb(FG_DIM))
-            .child("凍結: 履歴を焼き込んでクリア（凍結を戻すで復元可）")
+            .child("凍結: 適用範囲の履歴を焼き込んでロック（凍結を戻すで復元可）")
             .into_any_element(),
         FreezeState::Running(progress) => {
             let (done, total) = {
