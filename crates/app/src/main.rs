@@ -1486,6 +1486,12 @@ impl SpreadWindow {
     }
 
     fn set_tool(&mut self, tool: Tool) {
+        // TEMP DIAGNOSTIC: ツール切替の順番を実測する
+        println!(
+            "[TEMP DIAG] set_tool from={} to={}",
+            self.tool.label(),
+            tool.label()
+        );
         self.tool = tool;
         self.resize_edit = None;
         self.drag = None;
@@ -1886,6 +1892,11 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         if img.width() < 2 || img.height() < 2 {
             return;
         }
+        // TEMP DIAGNOSTIC: デスキーの選択範囲（正規化 bbox）を実測する
+        println!(
+            "[TEMP DIAG] deskew_line page={} x {fx0:.3}..{fx1:.3} y {fy0:.3}..{fy1:.3}",
+            drag.page_index
+        );
         let cfg = self.deskew_precision.config(self.deskew_orient);
         match estimate_line_angle_with(img, fx0, fy0, fx1, fy1, &cfg) {
             Some(angle) => {
@@ -2327,6 +2338,15 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             self.scope = ApplyScope::Visible;
         }
         let idx = self.color_polys.len();
+        // TEMP DIAGNOSTIC: 地色範囲の追加内容（ページ・正規化 bbox）を実測する
+        for (page, pts) in &polys {
+            println!(
+                "[TEMP DIAG] add_color_poly region={} page={} bbox={}",
+                idx + 1,
+                page,
+                diag_bbox(pts)
+            );
+        }
         self.color_polys.push(ColorPoly { polys });
         self.region_sel.clear();
         self.region_sel.push(idx);
@@ -2693,6 +2713,24 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let strength = self.pull_strength_pct as f32 / 100.0;
         // 適用範囲（表示中/左/右）の各ページへ範囲を配る。範囲を描いていないページにも配り、
         // 反対側のページでは mirror_ranges に従って左右反転する
+        // TEMP DIAGNOSTIC: 適用時の適用範囲・範囲リスト・deskew 直線を実測する
+        println!(
+            "[TEMP DIAG] apply_color_match scope={} targets={:?} mirror={} deskew_line={:?}",
+            self.scope_label(),
+            self.scope_indices(),
+            self.mirror_ranges,
+            self.deskew_line.as_ref().map(|l| (l.page, l.x0, l.y0, l.x1, l.y1, l.angle))
+        );
+        for (i, region) in self.color_polys.iter().enumerate() {
+            for (page, pts) in &region.polys {
+                println!(
+                    "[TEMP DIAG] apply region={} page={} bbox={}",
+                    i + 1,
+                    page,
+                    diag_bbox(pts)
+                );
+            }
+        }
         let mut applied = 0;
         let mut applied_pages = Vec::new();
         let mut any_mirrored = false;
@@ -2704,6 +2742,13 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 let (polys, mirrored) = self.region_polys_for_page(&region.polys, page_index);
                 page_mirrored |= mirrored;
                 for pts in polys {
+                    // TEMP DIAGNOSTIC: 実際に適用するポリゴン（mirror 後）を実測する
+                    println!(
+                        "[TEMP DIAG] apply page={} mirrored={} bbox={}",
+                        page_index,
+                        mirrored,
+                        diag_bbox(&pts)
+                    );
                     if self.book.apply_op(
                         id,
                         EditOp::PullToBase {
@@ -7895,6 +7940,21 @@ fn resize_field(
 }
 
 /// ページ番号の一覧ラベル（p.2, p.3 / 多いときは p.2〜p.40（39 ページ））。
+/// TEMP DIAGNOSTIC: 正規化ポリゴンの bbox をログ用に要約する。
+fn diag_bbox(pts: &[(f32, f32)]) -> String {
+    if pts.is_empty() {
+        return "empty".to_string();
+    }
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for &(x, y) in pts {
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x);
+        y1 = y1.max(y);
+    }
+    format!("x {x0:.3}..{x1:.3} y {y0:.3}..{y1:.3} n={}", pts.len())
+}
+
 fn page_list_label(pages: &[usize]) -> String {
     match pages {
         [] => "0 ページ".to_string(),
