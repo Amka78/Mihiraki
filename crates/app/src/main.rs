@@ -4965,10 +4965,12 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             return;
         }
         let mut restored = 0;
+        let mut restored_pages: Vec<usize> = Vec::new();
         for i in self.checked_indices() {
             let Some(id) = self.page_at(i) else { continue };
             if self.book.page_mut(id).is_some_and(|p| p.unfreeze()) {
                 restored += 1;
+                restored_pages.push(i);
             }
         }
         if restored > 0 {
@@ -4977,7 +4979,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             self.thumbs.clear();
         }
         self.freeze_state = FreezeState::Done(if restored > 0 {
-            format!("{} ページの凍結を戻しました", restored)
+            format!("{} の凍結を戻しました", page_list_label(&restored_pages))
         } else {
             "戻す凍結がありません".to_string()
         });
@@ -5566,6 +5568,7 @@ async fn poll_freeze_apply(
                 let _ = this.update(&mut *cx, |this, cx| {
                     let mut applied = 0;
                     let mut skipped = 0;
+                    let mut applied_pages: Vec<usize> = Vec::new();
                     for r in results {
                         let Some(&page_rev) = revisions.get(r.index) else { continue };
                         let Some(id) = this.page_at(r.index) else { continue };
@@ -5579,6 +5582,7 @@ async fn poll_freeze_apply(
                             .is_some_and(|p| p.freeze_with(r.source, Some(r.bytes)))
                         {
                             applied += 1;
+                            applied_pages.push(r.index);
                         }
                     }
                     if applied > 0 {
@@ -5587,7 +5591,11 @@ async fn poll_freeze_apply(
                         this.render_dims.clear();
                         this.thumbs.clear();
                     }
-                    let mut msg = format!("{} ページを凍結", applied);
+                    let mut msg = if applied > 0 {
+                        format!("{} を凍結", page_list_label(&applied_pages))
+                    } else {
+                        format!("{} ページを凍結", applied)
+                    };
                     if skipped > 0 {
                         msg.push_str(&format!("（{} ページは編集されたためスキップ）", skipped));
                     }
@@ -5597,6 +5605,8 @@ async fn poll_freeze_apply(
                     this.freeze_state = FreezeState::Done(msg);
                     cx.notify();
                 });
+                // ページ一覧の凍結マーク（🔒・琥珀背景）を確実に描き直す
+                let _ = cx.refresh();
                 break;
             }
             Ok(Err(e)) => {
@@ -7818,6 +7828,25 @@ fn resize_field(
         .text_color(rgb(FG))
         .on_click(cx.listener(handler))
         .child(text)
+}
+
+/// ページ番号の一覧ラベル（p.2, p.3 / 多いときは p.2〜p.40（39 ページ））。
+fn page_list_label(pages: &[usize]) -> String {
+    match pages {
+        [] => "0 ページ".to_string(),
+        [only] => format!("p.{}", only + 1),
+        [first, .., last] if pages.len() > 4 => {
+            format!("p.{}〜p.{}（{} ページ）", first + 1, last + 1, pages.len())
+        }
+        _ => format!(
+            "p.{}",
+            pages
+                .iter()
+                .map(|i| (i + 1).to_string())
+                .collect::<Vec<_>>()
+                .join(", p.")
+        ),
+    }
 }
 
 /// バイト数を人が読みやすい表記（KB / MB）へ。1 KB = 1000 B。
