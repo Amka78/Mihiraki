@@ -511,6 +511,8 @@ const PULL_STRENGTH_DEFAULT: i32 = 25;
 const SHADOW_STRENGTH_DEFAULT: i32 = 100;
 /// 同色領域: 色差しきい値の既定値（各 RGB チャンネルの差）
 const PICK_TOL_DEFAULT: u8 = 24;
+/// 地色統一・陰影除去: 反対側のページへ範囲を配るとき左右反転する（既定 ON）
+const MIRROR_RANGES_DEFAULT: bool = true;
 /// 同色領域: 色差しきい値のステッパー刻み
 const PICK_TOL_STEP: i8 = 8;
 /// 地色統一: 適用率のステッパー刻み（%）
@@ -605,6 +607,8 @@ struct SpreadWindow {
     shadow_polys: Vec<ColorPoly>,
     /// 陰影除去: 補正率（0..100%）
     shadow_strength_pct: i32,
+    /// 地色統一・陰影除去: 反対側のページへ範囲を配るとき左右反転する
+    mirror_ranges: bool,
     /// 同色領域: 色差しきい値（各チャンネル差 0..255。範囲の形「同色領域」で使う）
     pick_tol: u8,
     /// 領域（地色統一・陰影除去）: 選択中の領域 index（アクティブなツールの領域リスト）
@@ -840,6 +844,7 @@ impl SpreadWindow {
             shadow_base: None,
             shadow_polys: Vec::new(),
             shadow_strength_pct: SHADOW_STRENGTH_DEFAULT,
+            mirror_ranges: MIRROR_RANGES_DEFAULT,
             pick_tol: PICK_TOL_DEFAULT,
             region_sel: Vec::new(),
             region_drag: None,
@@ -1150,6 +1155,54 @@ impl SpreadWindow {
         } else {
             ApplyScope::Visible
         };
+    }
+
+    /// ページがスロットのどちら側か（0 = 表示上の左、1 = 表示上の右）。単ページは None。
+    fn slot_side_of(&self, page: usize) -> Option<usize> {
+        for slot in self.slots() {
+            if let Some(pos) = slot.iter().position(|&p| p == page) {
+                return (slot.len() == 2).then_some(pos);
+            }
+        }
+        None
+    }
+
+    /// 範囲（ページごとのポリゴン）を指定ページへ配るときのポリゴン列を決める。
+    /// そのページ向けのポリゴンがあればそのまま使う。無ければ同じ側で描かれたポリゴンを
+    /// 使い、それも無ければ（反対側の）ポリゴンを `mirror_ranges` に従って左右反転して配る。
+    /// 戻り値の bool は左右反転して配ったかどうか。
+    fn region_polys_for_page(
+        &self,
+        polys: &[(usize, Vec<(f32, f32)>)],
+        target: usize,
+    ) -> (Vec<Vec<(f32, f32)>>, bool) {
+        let direct: Vec<Vec<(f32, f32)>> = polys
+            .iter()
+            .filter(|(page, _)| *page == target)
+            .map(|(_, pts)| pts.clone())
+            .collect();
+        if !direct.is_empty() {
+            return (direct, false);
+        }
+        let side = self.slot_side_of(target);
+        if side.is_some() {
+            let same_side: Vec<Vec<(f32, f32)>> = polys
+                .iter()
+                .filter(|(page, _)| self.slot_side_of(*page) == side)
+                .map(|(_, pts)| pts.clone())
+                .collect();
+            if !same_side.is_empty() {
+                return (same_side, false);
+            }
+        }
+        if self.mirror_ranges && side.is_some() {
+            let mirrored = polys
+                .iter()
+                .map(|(_, pts)| pts.iter().map(|&(x, y)| (1.0 - x, y)).collect())
+                .collect();
+            return (mirrored, true);
+        }
+        (polys.iter().map(|(_, pts)| pts.clone()).collect(), false)
     }
 
     /// 適用範囲の表示ラベル
@@ -2269,6 +2322,10 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
     /// 地色統一: 確定した囲い（ページ分割済み）を範囲リストへ追加して選択する。
     /// 複数エリアを重ねて指定できる（新しい囲いは置き換えではなく追加）。
     fn add_color_poly(&mut self, polys: Vec<(usize, Vec<(f32, f32)>)>, done_label: &str) {
+        // 見開きをまたぐ範囲は両ページへ配る前提なので適用範囲を表示中にする
+        if polys.len() >= 2 {
+            self.scope = ApplyScope::Visible;
+        }
         let idx = self.color_polys.len();
         self.color_polys.push(ColorPoly { polys });
         self.region_sel.clear();
@@ -2449,6 +2506,10 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
 
     /// 陰影除去: 確定した囲い（ページ分割済み）を陰影範囲リストへ追加して選択する。
     fn add_shadow_poly(&mut self, polys: Vec<(usize, Vec<(f32, f32)>)>, done_label: &str) {
+        // 見開きをまたぐ範囲は両ページへ配る前提なので適用範囲を表示中にする
+        if polys.len() >= 2 {
+            self.scope = ApplyScope::Visible;
+        }
         let regions = self.shadow_polys.len() + 1;
         self.shadow_polys.push(ColorPoly { polys });
         self.region_sel.clear();
@@ -2630,23 +2691,36 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             return;
         }
         let strength = self.pull_strength_pct as f32 / 100.0;
+        // 適用範囲（表示中/左/右）の各ページへ範囲を配る。範囲を描いていないページにも配り、
+        // 反対側のページでは mirror_ranges に従って左右反転する
         let mut applied = 0;
         let mut applied_pages = Vec::new();
-        for poly in &self.color_polys {
-            for (page_index, pts) in &poly.polys {
-                let Some(id) = self.page_at(*page_index) else { continue };
-                if self.book.apply_op(
-                    id,
-                    EditOp::PullToBase {
-                        base,
-                        poly: pts.clone(),
-                        strength,
-                        exclude: self.exclude_colors.clone(),
-                    },
-                ) {
-                    applied += 1;
-                    applied_pages.push(*page_index);
+        let mut any_mirrored = false;
+        for page_index in self.scope_indices() {
+            let Some(id) = self.page_at(page_index) else { continue };
+            let mut page_ops = 0;
+            let mut page_mirrored = false;
+            for region in &self.color_polys {
+                let (polys, mirrored) = self.region_polys_for_page(&region.polys, page_index);
+                page_mirrored |= mirrored;
+                for pts in polys {
+                    if self.book.apply_op(
+                        id,
+                        EditOp::PullToBase {
+                            base,
+                            poly: pts,
+                            strength,
+                            exclude: self.exclude_colors.clone(),
+                        },
+                    ) {
+                        page_ops += 1;
+                    }
                 }
+            }
+            if page_ops > 0 {
+                applied += page_ops;
+                applied_pages.push(page_index);
+                any_mirrored |= page_mirrored;
             }
         }
         if applied > 0 {
@@ -2662,7 +2736,11 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             } else {
                 format!("p.{}", applied_pages[0] + 1)
             };
-            self.status = Some(format!("{pages_label}・地色統一を適用（適用率 {}%）", self.pull_strength_pct));
+            let mirror_note = if any_mirrored { "・反対側は左右反転" } else { "" };
+            self.status = Some(format!(
+                "{pages_label}・地色統一を適用（適用率 {}%）{mirror_note}",
+                self.pull_strength_pct
+            ));
         } else {
             self.status = Some("地色統一を適用できるページがありません".to_string());
         }
@@ -2695,17 +2773,20 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             return;
         }
         let strength = self.pull_strength_pct as f32 / 100.0;
-        // 確定済みの全範囲を各チェックページへ適用する
+        // 確定済みの全範囲を各チェックページへ適用する（反対側のページは左右反転して配る）
         let mut ops = Vec::new();
+        let mut any_mirrored = false;
         for &pageno in &indices {
             let Some(id) = self.page_at(pageno) else { continue };
-            for poly in &self.color_polys {
-                for (_, pts) in &poly.polys {
+            for region in &self.color_polys {
+                let (polys, mirrored) = self.region_polys_for_page(&region.polys, pageno);
+                any_mirrored |= mirrored;
+                for pts in polys {
                     ops.push((
                         id,
                         EditOp::PullToBase {
                             base,
-                            poly: pts.clone(),
+                            poly: pts,
                             strength,
                             exclude: self.exclude_colors.clone(),
                         },
@@ -2718,8 +2799,9 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         }
+        let mirror_note = if any_mirrored { "・反対側は左右反転" } else { "" };
         let done_message = format!(
-            "チェック {} ページ・地色統一を適用（適用率 {}%）",
+            "チェック {} ページ・地色統一を適用（適用率 {}%）{mirror_note}",
             indices.len(),
             self.pull_strength_pct
         );
@@ -2745,21 +2827,24 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         }
-        // ページごとに、そのページへ載っている全エリアのポリゴンをまとめて適用する
-        let mut by_page: Vec<(usize, Vec<Vec<(f32, f32)>>)> = Vec::new();
-        for poly in &self.shadow_polys {
-            for (page_index, pts) in &poly.polys {
-                match by_page.iter_mut().find(|(i, _)| i == page_index) {
-                    Some((_, list)) => list.push(pts.clone()),
-                    None => by_page.push((*page_index, vec![pts.clone()])),
-                }
-            }
-        }
         let strength = self.shadow_strength_pct as f32 / 100.0;
+        // 適用範囲（表示中/左/右）の各ページへ範囲を配る。範囲を描いていないページにも配り、
+        // 反対側のページでは mirror_ranges に従って左右反転する
         let mut applied = 0;
         let mut applied_pages = Vec::new();
-        for (page_index, list) in by_page {
+        let mut any_mirrored = false;
+        for page_index in self.scope_indices() {
             let Some(id) = self.page_at(page_index) else { continue };
+            let mut list: Vec<Vec<(f32, f32)>> = Vec::new();
+            let mut page_mirrored = false;
+            for region in &self.shadow_polys {
+                let (polys, mirrored) = self.region_polys_for_page(&region.polys, page_index);
+                page_mirrored |= mirrored;
+                list.extend(polys);
+            }
+            if list.is_empty() {
+                continue;
+            }
             if self.book.apply_op(
                 id,
                 EditOp::ShadowRemove {
@@ -2770,6 +2855,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             ) {
                 applied += 1;
                 applied_pages.push(page_index);
+                any_mirrored |= page_mirrored;
             }
         }
         if applied > 0 {
@@ -2785,8 +2871,9 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             } else {
                 format!("p.{}", applied_pages[0] + 1)
             };
+            let mirror_note = if any_mirrored { "・反対側は左右反転" } else { "" };
             self.status = Some(format!(
-                "{pages_label}・陰影除去を適用（補正率 {}%）",
+                "{pages_label}・陰影除去を適用（補正率 {}%）{mirror_note}",
                 self.shadow_strength_pct
             ));
         } else {
@@ -2820,21 +2907,26 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         }
-        // 全エリアのポリゴンを各チェックページへまとめて適用する（1 ページ 1 操作）
-        let all_polys: Vec<Vec<(f32, f32)>> = self
-            .shadow_polys
-            .iter()
-            .flat_map(|p| p.polys.iter().map(|(_, pts)| pts.clone()))
-            .collect();
+        // 全エリアのポリゴンを各チェックページへ配る（1 ページ 1 操作。反対側は左右反転）
         let strength = self.shadow_strength_pct as f32 / 100.0;
         let mut ops = Vec::new();
+        let mut any_mirrored = false;
         for &pageno in &indices {
             let Some(id) = self.page_at(pageno) else { continue };
+            let mut list: Vec<Vec<(f32, f32)>> = Vec::new();
+            for region in &self.shadow_polys {
+                let (polys, mirrored) = self.region_polys_for_page(&region.polys, pageno);
+                any_mirrored |= mirrored;
+                list.extend(polys);
+            }
+            if list.is_empty() {
+                continue;
+            }
             ops.push((
                 id,
                 EditOp::ShadowRemove {
                     base,
-                    polys: all_polys.clone(),
+                    polys: list,
                     strength,
                 },
             ));
@@ -2844,8 +2936,9 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         }
+        let mirror_note = if any_mirrored { "・反対側は左右反転" } else { "" };
         let done_message = format!(
-            "チェック {} ページ・陰影除去を適用（補正率 {}%）",
+            "チェック {} ページ・陰影除去を適用（補正率 {}%）{mirror_note}",
             indices.len(),
             self.shadow_strength_pct
         );
@@ -4976,6 +5069,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.shadow_base = None;
         self.shadow_polys.clear();
         self.shadow_strength_pct = SHADOW_STRENGTH_DEFAULT;
+        self.mirror_ranges = MIRROR_RANGES_DEFAULT;
         self.pick_tol = PICK_TOL_DEFAULT;
         self.region_sel.clear();
         self.region_drag = None;
@@ -7911,6 +8005,19 @@ fn color_shape_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> i
                 "同色領域: ページをクリックすると、クリック位置の色と連結した同色領域を検出して範囲へ追加します"
                     .to_string(),
             );
+            cx.notify();
+        }));
+
+    // 反対側のページへ配るときの左右反転（見開きの谷側を両ページに揃える用途）
+    row = row
+        .child(div().w(px(12.0)))
+        .child(tool_button("range-mirror", "左右反転", this.mirror_ranges, cx, |this, _ev, _w, cx| {
+            this.mirror_ranges = !this.mirror_ranges;
+            this.status = Some(if this.mirror_ranges {
+                "左右反転: 反対側のページへ配るとき範囲を左右反転します".to_string()
+            } else {
+                "左右反転なし: 範囲を同じ位置のまま反対側のページへ配ります".to_string()
+            });
             cx.notify();
         }));
 
