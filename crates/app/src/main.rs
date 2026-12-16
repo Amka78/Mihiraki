@@ -1139,6 +1139,19 @@ impl SpreadWindow {
         }
     }
 
+    /// 画像上で範囲・枠などを直接指定したページへ適用範囲を合わせる（範囲操作の既定値）。
+    /// 見開きの 2 頁スロットでは表示上の左右（左右反転を考慮）で左/右、単ページでは表示中。
+    fn scope_follow_page(&mut self, index: usize) {
+        let slot = self.current_slot();
+        self.scope = if slot.len() == 2 && slot[0] == index {
+            ApplyScope::Left
+        } else if slot.len() == 2 && slot[1] == index {
+            ApplyScope::Right
+        } else {
+            ApplyScope::Visible
+        };
+    }
+
     /// 適用範囲の表示ラベル
     fn scope_label(&self) -> String {
         let count = self.page_count();
@@ -1689,9 +1702,18 @@ impl SpreadWindow {
             self.gap_bands = None;
             return;
         }
+        // 帯を指定したページを適用範囲の既定値にする（見開きをまたぐ帯は表示中のまま）
+        let (mut pages, band_count): (Vec<usize>, usize) = match &self.gap_bands {
+            Some(g) => (g.bands.iter().map(|b| b.page).collect(), g.bands.len()),
+            None => return,
+        };
+        pages.sort_unstable();
+        pages.dedup();
+        if let [page] = pages.as_slice() {
+            self.scope_follow_page(*page);
+        }
         self.status = Some(format!(
-            "隙間を指定（{} ページの帯・緑の囲い）。「適用」で適用範囲へ埋めます",
-            g.bands.len()
+            "隙間を指定（{band_count} ページの帯・緑の囲い）。「適用」で適用範囲へ埋めます"
         ));
     }
 
@@ -2204,6 +2226,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             return;
         }
         let (aw, ah) = self.page_render_dims(aid);
+        // クリックしたページを適用範囲の既定値にする（凍結など後続操作の対象を合わせる）
+        self.scope_follow_page(anchor);
         let fx = x as f32 / aw.max(1) as f32;
         let fy = y as f32 / ah.max(1) as f32;
         let radius_frac = self.params.spot_radius as f32 / aw.max(1) as f32;
@@ -2494,6 +2518,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 || (self.current_slot().contains(&fh.page_index) && self.current_slot().contains(&index))
         });
         if !continuing {
+            // 範囲を描き始めたページを適用範囲の既定値にする
+            self.scope_follow_page(index);
             // 新しい多角形を始める（表示外のページをクリックした場合など。確認済みの範囲は保持する）
             self.freehand = Some(FreehandState {
                 page_index: index,
@@ -2548,6 +2574,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 || (self.current_slot().contains(&fh.page_index) && self.current_slot().contains(&index))
         });
         if !continuing {
+            // 範囲を描き始めたページを適用範囲の既定値にする
+            self.scope_follow_page(index);
             // 新しい多角形を始める（確認済みの陰影範囲は保持する）
             self.freehand = Some(FreehandState {
                 page_index: index,
@@ -3386,6 +3414,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             cx.notify();
             return;
         };
+        // 領域を指定したページを適用範囲の既定値にする
+        self.scope_follow_page(index);
         let Some(id) = self.page_at(index) else { return };
         let Some(img) = self.book.render_page(id) else { return };
         let Some(poly) = model::region::pick_connected_region(&img, x, y, self.pick_tol) else {
@@ -3491,6 +3521,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             Tool::Deskew => {
                 if self.deskew_mode == DeskewMode::LineRect {
                     if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                        // 範囲を指定したページを適用範囲の既定値にする
+                        self.scope_follow_page(index);
                         // 新しい範囲を描き直すため、検出済みの直線を一旦消す
                         self.deskew_line = None;
                         self.drag = Some(DragState {
@@ -3505,6 +3537,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             // 縦位置整列: ドラッグで基準線の範囲を指定する（範囲内の水平線の縦位置を検出）
             Tool::Align => {
                 if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                    // 範囲を指定したページを適用範囲の既定値にする
+                    self.scope_follow_page(index);
                     // 新しい範囲を描き直すため、検出済みの基準線を一旦消す
                     self.align_ref = None;
                     self.drag = Some(DragState {
@@ -3517,6 +3551,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
             }
             Tool::Warp => {
                 if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                    // 範囲を指定したページを適用範囲の既定値にする
+                    self.scope_follow_page(index);
                     // 新しい範囲を描き直すため、検出済みの曲線を一旦消す
                     self.warp_ref = None;
                     self.drag = Some(DragState {
@@ -3538,6 +3574,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     None => (handle.is_some()).then(|| self.crop.map(|c| c.page_index)).flatten(),
                 };
                 let Some(index) = index else { return };
+                // 枠を作ったページを適用範囲の既定値にする
+                self.scope_follow_page(index);
                 let Some(id) = self.page_at(index) else { return };
                 let (w, h) = self.page_render_dims(id);
                 // ドラッグ開始の画像座標（画像外クリックは画像端へクランプして使う）
@@ -3609,6 +3647,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 ColorToolMode::Range => match self.range_shape {
                     RangeShape::Freehand => {
                         if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                            // 範囲を描き始めたページを適用範囲の既定値にする
+                            self.scope_follow_page(index);
                             // 新しい囲いを描き始める（確認済みの範囲は保持して追加していく）
                             self.freehand = Some(FreehandState {
                                 page_index: index,
@@ -3621,6 +3661,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     }
                     RangeShape::Rect | RangeShape::Circle => {
                         if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                            // 範囲を描き始めたページを適用範囲の既定値にする
+                            self.scope_follow_page(index);
                             self.drag = Some(DragState {
                                 page_index: index,
                                 start: ev.position,
@@ -3654,6 +3696,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 ShadowToolMode::Range => match self.range_shape {
                     RangeShape::Freehand => {
                         if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                            // 範囲を描き始めたページを適用範囲の既定値にする
+                            self.scope_follow_page(index);
                             // 新しい囲いを描き始める（確定済みの陰影範囲は保持する）
                             self.freehand = Some(FreehandState {
                                 page_index: index,
@@ -3666,6 +3710,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                     }
                     RangeShape::Rect | RangeShape::Circle => {
                         if let Some((index, _, _)) = self.point_to_image(ev.position, window) {
+                            // 範囲を描き始めたページを適用範囲の既定値にする
+                            self.scope_follow_page(index);
                             self.drag = Some(DragState {
                                 page_index: index,
                                 start: ev.position,
