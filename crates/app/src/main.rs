@@ -5107,6 +5107,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
                 self.zoom_pct = ZOOM_DEFAULT;
                 self.fit_basis = None;
                 self.offset = 0;
+                self.flip_spread = false;
                 let message = format!("p.1〜{} を読み込み: {}", self.page_count(), path.display());
                 self.reset_after_open(path, &message);
                 true
@@ -5130,7 +5131,8 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.freehand = None;
         self.crop = None;
         self.crop_adjust = None;
-        self.flip_spread = false;
+        // flip_spread（見開きの左右反転）は表示状態 (.miho の view) として復元するため
+        // ここではリセットしない。プロジェクト以外を開くときは open_path 側で戻す。
         self.base_color = None;
         self.color_polys.clear();
         self.gap_bands = None;
@@ -5197,6 +5199,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         self.zoom_pct = ZOOM_DEFAULT;
         self.fit_basis = None;
         self.offset = 0;
+        self.flip_spread = false;
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         if let Some(v) = view {
