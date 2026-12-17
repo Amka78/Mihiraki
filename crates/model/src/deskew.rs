@@ -799,12 +799,12 @@ mod tests {
         // 水平線を Deskew(+3°) で傾け、検出 → straighten → 同じ Deskew で戻すと水平に戻る
         let base = line_at(500, 360, 0.0);
         let mut tilted = base.clone();
-        crate::ops::EditOp::Deskew { degrees: 3.0 }.apply(&mut tilted);
+        crate::ops::EditOp::Deskew { degrees: 3.0, fill: crate::ops::EdgeFill::None }.apply(&mut tilted);
         let angle = estimate_line_angle(&tilted, 0.0, 0.0, 1.0, 1.0).unwrap();
         let fix = straighten_degrees(angle);
         assert!((angle - 3.0).abs() <= 2.0, "angle {angle}");
         let mut restored = tilted;
-        crate::ops::EditOp::Deskew { degrees: fix }.apply(&mut restored);
+        crate::ops::EditOp::Deskew { degrees: fix, fill: crate::ops::EdgeFill::None }.apply(&mut restored);
         let after = estimate_line_angle(&restored, 0.0, 0.0, 1.0, 1.0).unwrap();
         assert!(after <= 2.0 || after >= 178.0, "after {after}");
     }

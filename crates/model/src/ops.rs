@@ -1,4 +1,4 @@
-use image::{DynamicImage, Rgb, RgbImage, imageops};
+use image::{DynamicImage, RgbImage, Rgba, RgbaImage, imageops};
 use imageproc::geometric_transformations::{Interpolation, rotate_about_center};
 use serde::{Deserialize, Serialize};
 
@@ -11,7 +11,12 @@ pub enum EditOp {
     /// 90° 単位の回転（0 は無操作）。
     Rotate { quarter_turns: i32 },
     /// スキャンの傾き補正。正の値は時計回り。
-    Deskew { degrees: f64 },
+    /// fill は回転で四辺にできる隙間の埋め方（旧 .miho は None として読み込む）。
+    Deskew {
+        degrees: f64,
+        #[serde(default)]
+        fill: EdgeFill,
+    },
     /// 指定矩形（x, y, w, h）で切り出し。
     Crop { x: u32, y: u32, w: u32, h: u32 },
     /// レベル補正: 黒点・白点のリマップとガンマ（1.0 でガンマなし）。
@@ -81,6 +86,43 @@ pub enum EditOp {
     },
 }
 
+/// デスキュー回転で四辺（特に四隅）にできる隙間の埋め方。
+/// 傾き補正は同一キャンバス内で回転するため、回転角ぶんの三角形が元画像の外側になる。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EdgeFill {
+    /// 埋めない（外側は白のまま。従来の動作）
+    #[default]
+    None,
+    /// 端の画素を外側へ引き伸ばす（最も近い端の色を複製）
+    Stretch,
+    /// 端を鏡像で延長する（境界を折り返して連続させる）
+    Mirror,
+    /// 端付近の紙色（行ごとの中央値）で塗る（文字を伸ばさない・鏡写しにしない）
+    Paper,
+}
+
+impl EdgeFill {
+    /// UI 表示用の短いラベル。
+    pub fn label(self) -> &'static str {
+        match self {
+            EdgeFill::None => "なし",
+            EdgeFill::Stretch => "伸ばす",
+            EdgeFill::Mirror => "鏡像",
+            EdgeFill::Paper => "紙色",
+        }
+    }
+
+    /// 切替順（なし → 伸ばす → 鏡像 → 紙色 → なし）。
+    pub fn next(self) -> Self {
+        match self {
+            EdgeFill::None => EdgeFill::Stretch,
+            EdgeFill::Stretch => EdgeFill::Mirror,
+            EdgeFill::Mirror => EdgeFill::Paper,
+            EdgeFill::Paper => EdgeFill::None,
+        }
+    }
+}
+
 /// 湾曲補正のシフト上限（高さの 20%。これを超えるシフトは検出ミスとみなしてクランプ）。
 pub const WARP_MAX_SHIFT: f32 = 0.2;
 
@@ -107,7 +149,14 @@ impl EditOp {
             EditOp::Rotate { quarter_turns } => {
                 format!("回転 {}°", quarter_turns.rem_euclid(4) * 90)
             }
-            EditOp::Deskew { degrees } => format!("デスキュー {:.1}°", degrees),
+            EditOp::Deskew { degrees, fill } => {
+                let base = format!("デスキュー {:.1}°", degrees);
+                if *fill == EdgeFill::None {
+                    base
+                } else {
+                    format!("{base}（端: {}）", fill.label())
+                }
+            }
             EditOp::Crop { w, h, .. } => format!("トリミング {}×{}", w, h),
             EditOp::Level { black, white, .. } => format!("レベル補正 {}-{}", black, white),
             EditOp::Denoise { strength } => format!("ノイズ除去 {}", strength),
@@ -138,17 +187,26 @@ impl EditOp {
                 3 => *img = img.rotate270(),
                 _ => {}
             },
-            EditOp::Deskew { degrees } => {
+            EditOp::Deskew { degrees, fill } => {
                 if degrees.abs() > f64::EPSILON {
-                    // imageproc の rotate_about_center はラジアン指定・ImageBuffer 入力
-                    let theta = (*degrees as f32).to_radians();
-                    let rotated = rotate_about_center(
-                        &img.to_rgba8(),
-                        theta,
-                        Interpolation::Bilinear,
-                        RGBA_WHITE,
-                    );
-                    *img = DynamicImage::ImageRgba8(rotated);
+                    if *fill == EdgeFill::None {
+                        // imageproc の rotate_about_center はラジアン指定・ImageBuffer 入力
+                        let theta = (*degrees as f32).to_radians();
+                        let rotated = rotate_about_center(
+                            &img.to_rgba8(),
+                            theta,
+                            Interpolation::Bilinear,
+                            RGBA_WHITE,
+                        );
+                        *img = DynamicImage::ImageRgba8(rotated);
+                    } else {
+                        let theta = (*degrees as f32).to_radians();
+                        *img = DynamicImage::ImageRgba8(rotate_with_fill(
+                            &img.to_rgba8(),
+                            theta,
+                            *fill,
+                        ));
+                    }
                 }
             }
             EditOp::Crop { x, y, w, h } => {
@@ -199,6 +257,151 @@ impl EditOp {
             }
         }
     }
+}
+
+/// デスキュー回転 + 端の隙間埋め。中心・回転方向は imageproc の rotate_about_center と
+/// 同じ（中心 = 画像寸法 / 2、正の角度は時計回り）。出力画素から元画像座標を逆算し、
+/// 元画像の外側になる画素を fill に従って埋める。出力寸法は元と同じ。
+fn rotate_with_fill(src: &RgbaImage, theta: f32, fill: EdgeFill) -> RgbaImage {
+    let (w, h) = src.dimensions();
+    let mut out = RgbaImage::new(w, h);
+    if w < 2 || h < 2 {
+        return src.clone();
+    }
+    let (s, c) = theta.sin_cos();
+    let cx = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+    let max_x = (w - 1) as f32;
+    let max_y = (h - 1) as f32;
+    // 紙色を取る帯の幅（ページ端のごく内側）。広すぎると文字を拾う
+    let sample_w = ((w.min(h) as f32) * 0.02).clamp(4.0, 32.0) as u32;
+    // 元画像の外側を参照する画素（紙色モードの 2 パス目で埋める）
+    let mut gap = vec![false; w as usize * h as usize];
+
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            // dst → src（rotate_about_center の逆写像）
+            let sx = cx + c * dx + s * dy;
+            let sy = cy - s * dx + c * dy;
+            let inside = sx >= 0.0 && sx <= max_x && sy >= 0.0 && sy <= max_y;
+            if fill == EdgeFill::Paper && !inside {
+                gap[y as usize * w as usize + x as usize] = true;
+                continue;
+            }
+            let (px, py) = match fill {
+                EdgeFill::None => (sx, sy),
+                EdgeFill::Stretch => (sx.clamp(0.0, max_x), sy.clamp(0.0, max_y)),
+                EdgeFill::Mirror => (reflect_coord(sx, max_x), reflect_coord(sy, max_y)),
+                EdgeFill::Paper => (sx, sy),
+            };
+            out.put_pixel(x, y, sample_bilinear(src, px, py));
+        }
+    }
+
+    if fill == EdgeFill::Paper {
+        fill_paper_gaps(&mut out, &gap, w, h, sample_w);
+    }
+    out
+}
+
+/// 座標を 0..=max の範囲へ鏡像で折り返す（境界で連続させる）。
+fn reflect_coord(v: f32, max: f32) -> f32 {
+    if max <= 0.0 {
+        return 0.0;
+    }
+    let period = max * 2.0;
+    let t = v.rem_euclid(period);
+    if t > max { period - t } else { t }
+}
+
+/// バイリニア補間。座標は 0..=max にクランプし、隣接画素も端で複製する
+/// （境界で白が混ざる縞を作らない）。
+fn sample_bilinear(img: &RgbaImage, x: f32, y: f32) -> Rgba<u8> {
+    let (w, h) = img.dimensions();
+    let x = x.clamp(0.0, (w - 1) as f32);
+    let y = y.clamp(0.0, (h - 1) as f32);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let p00 = img.get_pixel(x0, y0).0;
+    let p10 = img.get_pixel(x1, y0).0;
+    let p01 = img.get_pixel(x0, y1).0;
+    let p11 = img.get_pixel(x1, y1).0;
+    let mut out = [255u8; 4];
+    for (ch, o) in out.iter_mut().enumerate() {
+        let top = p00[ch] as f32 * (1.0 - fx) + p10[ch] as f32 * fx;
+        let bottom = p01[ch] as f32 * (1.0 - fx) + p11[ch] as f32 * fx;
+        *o = (top * (1.0 - fy) + bottom * fy).round().clamp(0.0, 255.0) as u8;
+    }
+    Rgba(out)
+}
+
+/// 紙色モード: 行ごとに有効範囲（元画像の内側）の左右端から紙色を中央値で求め、
+/// その行の左右の隙間を同じ色で塗る。有効画素が無い行は他の行の紙色で埋める。
+fn fill_paper_gaps(out: &mut RgbaImage, gap: &[bool], w: u32, h: u32, sample_w: u32) {
+    let is_gap = |x: u32, y: u32| gap[y as usize * w as usize + x as usize];
+    let mut fallback: Option<Rgba<u8>> = None;
+    for y in 0..h {
+        let first = (0..w).find(|&x| !is_gap(x, y));
+        let last = (0..w).rev().find(|&x| !is_gap(x, y));
+        let (Some(x0), Some(x1)) = (first, last) else {
+            continue;
+        };
+        let left = paper_color(out, y, x0, x1, sample_w, true);
+        let right = paper_color(out, y, x0, x1, sample_w, false);
+        if fallback.is_none() {
+            fallback = Some(left);
+        }
+        for x in 0..x0 {
+            out.put_pixel(x, y, left);
+        }
+        for x in (x1 + 1)..w {
+            out.put_pixel(x, y, right);
+        }
+    }
+    if let Some(color) = fallback {
+        for y in 0..h {
+            for x in 0..w {
+                if is_gap(x, y) {
+                    out.put_pixel(x, y, color);
+                }
+            }
+        }
+    }
+}
+
+/// 有効範囲 [x0, x1] の左右端から sample_w 画素の中央値色を取る（左端 or 右端）。
+fn paper_color(
+    img: &RgbaImage,
+    y: u32,
+    x0: u32,
+    x1: u32,
+    sample_w: u32,
+    left: bool,
+) -> Rgba<u8> {
+    let (start, end) = if left {
+        (x0, (x0 + sample_w.saturating_sub(1)).min(x1))
+    } else {
+        (x1.saturating_sub(sample_w.saturating_sub(1)), x1)
+    };
+    let mut ch = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for x in start..=end {
+        let p = img.get_pixel(x, y).0;
+        for (k, v) in ch.iter_mut().enumerate() {
+            v.push(p[k]);
+        }
+    }
+    let mut out = [255u8; 4];
+    for (k, v) in ch.iter_mut().enumerate() {
+        v.sort_unstable();
+        out[k] = v[v.len() / 2];
+    }
+    Rgba(out)
 }
 
 /// 地色統一: 正規化座標の多角形（poly）内の画素を base へ strength だけ引き寄せる。
@@ -666,7 +869,7 @@ fn apply_warp_v(img: &mut DynamicImage, dy: &[f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{GrayImage, Luma};
+    use image::{GrayImage, Luma, Rgb};
 
     /// w×h の画像で、ピクセル値が x + w*y になるパターン（小サイズ限定の u8）。
     fn pattern(w: u32, h: u32) -> DynamicImage {
@@ -1030,7 +1233,7 @@ mod tests {
     fn deskew_zero_is_identity() {
         let img = pattern(3, 2);
         let mut a = img.clone();
-        EditOp::Deskew { degrees: 0.0 }.apply(&mut a);
+        EditOp::Deskew { degrees: 0.0, fill: EdgeFill::None }.apply(&mut a);
         assert_eq!(a.to_rgb8(), img.to_rgb8());
     }
 
@@ -1039,7 +1242,7 @@ mod tests {
         // 微小角のデスキューは白背景で四隅を埋める（imageproc の仕様）。
         // 中心から離れた黒い領域がくずれず、寸法が保たれることを検証する。
         let mut img = DynamicImage::ImageLuma8(GrayImage::from_pixel(16, 16, Luma([0])));
-        EditOp::Deskew { degrees: 1.5 }.apply(&mut img);
+        EditOp::Deskew { degrees: 1.5, fill: EdgeFill::None }.apply(&mut img);
         let out = img.to_rgba8();
         assert_eq!((out.width(), out.height()), (16, 16));
         // 中央 4x4 は完全に黒のまま
@@ -1054,7 +1257,7 @@ mod tests {
     fn deskew_slight_keeps_dimensions_and_white_background() {
         // 目的: 微小角では寸法が保たれ、隅は白で埋まる
         let mut img = DynamicImage::ImageLuma8(GrayImage::from_pixel(8, 8, Luma([0])));
-        EditOp::Deskew { degrees: 1.5 }.apply(&mut img);
+        EditOp::Deskew { degrees: 1.5, fill: EdgeFill::None }.apply(&mut img);
         let out = img.to_rgba8();
         assert_eq!((out.width(), out.height()), (8, 8));
         // 中央付近は黒のまま、どこかに白背景が現れる
@@ -1064,11 +1267,66 @@ mod tests {
     }
 
     #[test]
+    fn deskew_fill_modes_fill_edge_gaps_with_paper_color() {
+        // 一様な紙色の画像を傾けると四辺に隙間ができるが、埋め方（伸ばす/鏡像/紙色）の
+        // どれでも紙色のまま埋まり、白い三角形が残らない。
+        let paper = [180u8, 172, 160];
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(32, 40, Rgb(paper)));
+        for fill in [EdgeFill::Stretch, EdgeFill::Mirror, EdgeFill::Paper] {
+            let mut a = img.clone();
+            EditOp::Deskew { degrees: 6.0, fill }.apply(&mut a);
+            let out = a.to_rgba8();
+            assert_eq!((out.width(), out.height()), (32, 40));
+            for (x, y, p) in out.enumerate_pixels() {
+                for ch in 0..3 {
+                    assert!(
+                        (p[ch] as i32 - paper[ch] as i32).abs() <= 2,
+                        "{fill:?} の端に紙色でない画素 ({x},{y}) ch={ch}: {p:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn deskew_fill_none_keeps_white_corners() {
+        // 従来どおり fill=None では回転の外側が白のまま残る
+        let mut img = DynamicImage::ImageRgb8(RgbImage::from_pixel(32, 40, Rgb([180, 172, 160])));
+        EditOp::Deskew { degrees: 6.0, fill: EdgeFill::None }.apply(&mut img);
+        let out = img.to_rgba8();
+        assert!(out.pixels().any(|p| p[0] > 240 && p[1] > 240 && p[2] > 240));
+    }
+
+    #[test]
+    fn deskew_fill_serde_defaults_to_none_and_roundtrips() {
+        // 旧 .miho（fill フィールドなし）は None として読める
+        let old: EditOp = serde_json::from_str(r#"{"Deskew":{"degrees":1.5}}"#).unwrap();
+        assert_eq!(old, EditOp::Deskew { degrees: 1.5, fill: EdgeFill::None });
+        let op = EditOp::Deskew { degrees: 1.5, fill: EdgeFill::Paper };
+        let back: EditOp = serde_json::from_str(&serde_json::to_string(&op).unwrap()).unwrap();
+        assert_eq!(op, back);
+    }
+
+    #[test]
+    fn edge_fill_cycles_through_all_modes() {
+        let mut fill = EdgeFill::None;
+        for expected in [EdgeFill::Stretch, EdgeFill::Mirror, EdgeFill::Paper, EdgeFill::None] {
+            fill = fill.next();
+            assert_eq!(fill, expected);
+        }
+        assert_eq!(EdgeFill::Paper.label(), "紙色");
+    }
+
+    #[test]
     fn labels_are_human_readable() {
         assert_eq!(EditOp::Rotate { quarter_turns: 1 }.label(), "回転 90°");
         assert_eq!(EditOp::Rotate { quarter_turns: -1 }.label(), "回転 270°");
         assert_eq!(EditOp::Crop { x: 0, y: 0, w: 12, h: 34 }.label(), "トリミング 12×34");
-        assert_eq!(EditOp::Deskew { degrees: 1.25 }.label(), "デスキュー 1.2°");
+        assert_eq!(EditOp::Deskew { degrees: 1.25, fill: EdgeFill::None }.label(), "デスキュー 1.2°");
+        assert_eq!(
+            EditOp::Deskew { degrees: 1.25, fill: EdgeFill::Mirror }.label(),
+            "デスキュー 1.2°（端: 鏡像）"
+        );
         assert_eq!(EditOp::Resize { width: 100, height: 200 }.label(), "リサイズ 100×200");
     }
 

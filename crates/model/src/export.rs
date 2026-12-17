@@ -1087,7 +1087,7 @@ mod tests {
         book.add_page(page_img(5, 5, [1, 2, 3]));
         // 3 枚目: 履歴あり・PNG
         let third = book.add_page(page_img(8, 4, [0, 0, 0]));
-        book.apply_op(third, EditOp::Deskew { degrees: 0.0 });
+        book.apply_op(third, EditOp::Deskew { degrees: 0.0, fill: crate::ops::EdgeFill::None });
 
         let snapshot = book.export_snapshot();
         let mut steps = Vec::new();

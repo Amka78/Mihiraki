@@ -29,7 +29,7 @@ use model::deskew::{
     estimate_horiz_line_y, estimate_horiz_line_y_near, estimate_line_angle_with, estimate_line_curve,
     straighten_degrees_to, DeskewPrecision, LineOrientation, ALIGN_SEARCH_BAND,
 };
-use model::ops::{EditOp, GapFillDir};
+use model::ops::{EditOp, EdgeFill, GapFillDir};
 use model::project::{ViewState, is_project_file, load_project, save_project};
 use model::watermark::{WatermarkTemplate, estimate_template, mask_preview};
 use image::GenericImageView;
@@ -184,6 +184,8 @@ enum ImageFitMode {
 /// パラメータ付き操作の現在値
 struct ParamState {
     deskew_deg: f64,
+    /// デスキュー回転で四辺にできる隙間の埋め方
+    deskew_fill: EdgeFill,
     level_black: u8,
     level_white: u8,
     denoise: u8,
@@ -196,6 +198,7 @@ impl Default for ParamState {
     fn default() -> Self {
         Self {
             deskew_deg: 0.0,
+            deskew_fill: EdgeFill::None,
             level_black: 0,
             level_white: 255,
             denoise: 1,
@@ -1589,7 +1592,10 @@ impl SpreadWindow {
     fn param_op(&self) -> Option<EditOp> {
         let p = &self.params;
         match self.tool {
-            Tool::Deskew => Some(EditOp::Deskew { degrees: p.deskew_deg }),
+            Tool::Deskew => Some(EditOp::Deskew {
+                degrees: p.deskew_deg,
+                fill: p.deskew_fill,
+            }),
             Tool::Level => Some(EditOp::Level {
                 black: p.level_black,
                 white: p.level_white,
@@ -7878,6 +7884,28 @@ fn tool_button(
         .child(label)
 }
 
+/// 動的ラベル版のツールバーボタン（切替のたびに表示が変わるもの）。
+fn tool_button_dynamic(
+    id: &'static str,
+    label: String,
+    active: bool,
+    cx: &mut Context<SpreadWindow>,
+    handler: impl Fn(&mut SpreadWindow, &ClickEvent, &mut Window, &mut Context<SpreadWindow>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .h(px(22.0))
+        .px_2()
+        .rounded_sm()
+        .bg(rgb(if active { ACCENT } else { BG_CANVAS }))
+        .text_xs()
+        .text_color(rgb(FG))
+        .on_click(cx.listener(handler))
+        .child(label)
+}
+
 /// 処理中のボタン表記。全面ロック中はどのボタンも押せないため、
 /// 実行系ボタン（適用・一括適用・凍結・書き出し等）のラベルを「処理中…」へ変える。
 fn busy_label(this: &SpreadWindow, normal: &'static str) -> &'static str {
@@ -8439,6 +8467,21 @@ fn param_row(this: &mut SpreadWindow, cx: &mut Context<SpreadWindow>) -> impl In
                     this.deskew_line = None;
                     cx.notify();
                 }))
+                .child(div().w(px(10.0)))
+                .child(tool_button_dynamic(
+                    "dk-fill",
+                    format!("端: {}", this.params.deskew_fill.label()),
+                    this.params.deskew_fill != EdgeFill::None,
+                    cx,
+                    |this, _ev, _w, cx| {
+                        this.params.deskew_fill = this.params.deskew_fill.next();
+                        this.status = Some(format!(
+                            "端の隙間の埋め方: {}（クリックで なし→伸ばす→鏡像→紙色）",
+                            this.params.deskew_fill.label()
+                        ));
+                        cx.notify();
+                    },
+                ))
                 .child(div().w(px(10.0)))
                 .child(match &this.deskew_line {
                     Some(l) => div()
