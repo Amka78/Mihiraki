@@ -1171,15 +1171,27 @@ impl SpreadWindow {
     }
 
     /// 範囲（ページごとのポリゴン）を指定ページへ配るときのポリゴン列を決める。
+    /// 範囲は「描いた見開き」に属するものとして扱い、`slot`（表示中の見開き）のページで
+    /// 描かれた範囲だけを配る。別の見開きで描いた範囲が「同じ側」という理由だけで
+    /// 現在のページへ適用されるのを防ぐ（一括適用のテンプレートも表示中の見開きの範囲）。
     /// そのページ向けのポリゴンがあればそのまま使う。無ければ同じ側で描かれたポリゴンを
     /// 使い、それも無ければ（反対側の）ポリゴンを `mirror_ranges` に従って左右反転して配る。
     /// 戻り値の bool は左右反転して配ったかどうか。
     fn region_polys_for_page(
         &self,
+        slot: &[usize],
         polys: &[(usize, Vec<(f32, f32)>)],
         target: usize,
     ) -> (Vec<Vec<(f32, f32)>>, bool) {
-        let direct: Vec<Vec<(f32, f32)>> = polys
+        let scoped: Vec<(usize, Vec<(f32, f32)>)> = polys
+            .iter()
+            .filter(|(page, _)| slot.contains(page))
+            .cloned()
+            .collect();
+        if scoped.is_empty() {
+            return (Vec::new(), false);
+        }
+        let direct: Vec<Vec<(f32, f32)>> = scoped
             .iter()
             .filter(|(page, _)| *page == target)
             .map(|(_, pts)| pts.clone())
@@ -1189,7 +1201,7 @@ impl SpreadWindow {
         }
         let side = self.slot_side_of(target);
         if side.is_some() {
-            let same_side: Vec<Vec<(f32, f32)>> = polys
+            let same_side: Vec<Vec<(f32, f32)>> = scoped
                 .iter()
                 .filter(|(page, _)| self.slot_side_of(*page) == side)
                 .map(|(_, pts)| pts.clone())
@@ -1199,13 +1211,13 @@ impl SpreadWindow {
             }
         }
         if self.mirror_ranges && side.is_some() {
-            let mirrored = polys
+            let mirrored = scoped
                 .iter()
                 .map(|(_, pts)| pts.iter().map(|&(x, y)| (1.0 - x, y)).collect())
                 .collect();
             return (mirrored, true);
         }
-        (polys.iter().map(|(_, pts)| pts.clone()).collect(), false)
+        (scoped.iter().map(|(_, pts)| pts.clone()).collect(), false)
     }
 
     /// 適用範囲の表示ラベル
@@ -2740,12 +2752,14 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let mut applied = 0;
         let mut applied_pages = Vec::new();
         let mut any_mirrored = false;
+        let slot = self.current_slot();
         for page_index in self.scope_indices() {
             let Some(id) = self.page_at(page_index) else { continue };
             let mut page_ops = 0;
             let mut page_mirrored = false;
             for region in &self.color_polys {
-                let (polys, mirrored) = self.region_polys_for_page(&region.polys, page_index);
+                let (polys, mirrored) =
+                    self.region_polys_for_page(&slot, &region.polys, page_index);
                 page_mirrored |= mirrored;
                 for pts in polys {
                     // TEMP DIAGNOSTIC: 実際に適用するポリゴン（mirror 後）を実測する
@@ -2827,10 +2841,12 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         // 確定済みの全範囲を各チェックページへ適用する（反対側のページは左右反転して配る）
         let mut ops = Vec::new();
         let mut any_mirrored = false;
+        let slot = self.current_slot();
         for &pageno in &indices {
             let Some(id) = self.page_at(pageno) else { continue };
             for region in &self.color_polys {
-                let (polys, mirrored) = self.region_polys_for_page(&region.polys, pageno);
+                let (polys, mirrored) =
+                    self.region_polys_for_page(&slot, &region.polys, pageno);
                 any_mirrored |= mirrored;
                 for pts in polys {
                     ops.push((
@@ -2884,12 +2900,14 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let mut applied = 0;
         let mut applied_pages = Vec::new();
         let mut any_mirrored = false;
+        let slot = self.current_slot();
         for page_index in self.scope_indices() {
             let Some(id) = self.page_at(page_index) else { continue };
             let mut list: Vec<Vec<(f32, f32)>> = Vec::new();
             let mut page_mirrored = false;
             for region in &self.shadow_polys {
-                let (polys, mirrored) = self.region_polys_for_page(&region.polys, page_index);
+                let (polys, mirrored) =
+                    self.region_polys_for_page(&slot, &region.polys, page_index);
                 page_mirrored |= mirrored;
                 list.extend(polys);
             }
@@ -2962,11 +2980,13 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let strength = self.shadow_strength_pct as f32 / 100.0;
         let mut ops = Vec::new();
         let mut any_mirrored = false;
+        let slot = self.current_slot();
         for &pageno in &indices {
             let Some(id) = self.page_at(pageno) else { continue };
             let mut list: Vec<Vec<(f32, f32)>> = Vec::new();
             for region in &self.shadow_polys {
-                let (polys, mirrored) = self.region_polys_for_page(&region.polys, pageno);
+                let (polys, mirrored) =
+                    self.region_polys_for_page(&slot, &region.polys, pageno);
                 any_mirrored |= mirrored;
                 list.extend(polys);
             }
