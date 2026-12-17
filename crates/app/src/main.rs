@@ -3111,7 +3111,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let hint = if self.watermark_template.is_some() {
             "「除去を適用」で全ページに適用。別ページで「サンプル追加」すると精度が上がります"
         } else {
-            "透かしらしい暗い領域がありません。範囲を変えるか、別ページでサンプル追加してください"
+            "透かしらしい領域が見つかりません。範囲を変えるか、別ページでサンプル追加してください"
         };
         self.status = Some(format!(
             "透かしを切り出し（{n} ページ・マスク {masks} セル）。{hint}"
@@ -3136,7 +3136,7 @@ fn build_gap_ops(&mut self, indices: &[usize]) -> Vec<(PageId, EditOp)> {
         let hint = if self.watermark_template.is_some() {
             format!("現在 {n} ページのサンプル（マスク {} セル）で再推定しました", self.watermark_template.as_ref().map(|t| t.masked).unwrap_or(0))
         } else {
-            "透かしらしい暗い領域がありません。別ページのサンプルを追加してください".to_string()
+            "透かしらしい領域が見つかりません。別ページのサンプルを追加してください".to_string()
         };
         self.status = Some(format!("p.{} をサンプル追加: {}", index + 1, hint));
     }
