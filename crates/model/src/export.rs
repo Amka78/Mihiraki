@@ -764,10 +764,19 @@ fn encode_image(img: &DynamicImage, options: &ExportOptions) -> Vec<u8> {
             // image crate の WebP エンコーダは lossless (VP8L) 固定のため、libwebp
             // バインディング（webp crate）で非可逆 VP8 エンコードする。品質 1..=100 で
             // サイズと画質のバランスを取る（高品質ほど綺麗で大きい）。
-            let encoder = webp::Encoder::from_image(img)
-                .expect("webp encoder init cannot fail");
-            let webp = encoder.encode(options.webp_quality as f32);
-            buf.extend_from_slice(&webp);
+            // webp crate の from_image は RGB8/RGBA8 のみ対応で、グレースケール
+            // （Luma8/LumaA8）や 16bit 画像は Err("Unimplemented") を返すため、
+            // JPEG と同様にアルファ有無で RGB/RGBA へ変換してからエンコードする。
+            let webp_out = if img.color().has_alpha() {
+                let rgba = img.to_rgba8();
+                let encoder = webp::Encoder::from_rgba(rgba.as_ref(), rgba.width(), rgba.height());
+                encoder.encode(options.webp_quality as f32)
+            } else {
+                let rgb = img.to_rgb8();
+                let encoder = webp::Encoder::from_rgb(rgb.as_ref(), rgb.width(), rgb.height());
+                encoder.encode(options.webp_quality as f32)
+            };
+            buf.extend_from_slice(&webp_out);
         }
     }
     buf
@@ -1355,5 +1364,35 @@ mod tests {
             low_size < high_size,
             "低品質の方が小さくなるはず: low={low_size} high={high_size}"
         );
+    }
+
+    /// WebP 書き出しはグレースケール（Luma8/LumaA8）や 16bit RGB でも落ちない。
+    /// webp クレートの from_image は RGB8/RGBA8 しか受け付けず、それ以外は
+    /// Err("Unimplemented") を返す（以前は expect で panic していた）ため、
+    /// encode_image 側で対応形式へ変換している（2026-12-17 のクラッシュ修正の回帰テスト）。
+    #[test]
+    fn webp_encodes_grayscale_and_16bit() {
+        let mut opts = ExportOptions::default();
+        opts.image_format = ExportImageFormat::Webp;
+        opts.webp_quality = 90;
+
+        let gray =
+            DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([200])));
+        let gray_webp = encode_image(&gray, &opts);
+        assert!(image::load_from_memory(&gray_webp).is_ok());
+
+        let gray_a = DynamicImage::ImageLumaA8(
+            image::GrayAlphaImage::from_pixel(8, 8, image::LumaA([200, 128])),
+        );
+        let gray_a_webp = encode_image(&gray_a, &opts);
+        assert!(image::load_from_memory(&gray_a_webp).is_ok());
+
+        let rgb16 = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(
+            8,
+            8,
+            image::Rgb([0x8000u16, 0x4000, 0x2000]),
+        ));
+        let rgb16_webp = encode_image(&rgb16, &opts);
+        assert!(image::load_from_memory(&rgb16_webp).is_ok());
     }
 }
