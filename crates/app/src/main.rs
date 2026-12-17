@@ -546,8 +546,10 @@ struct SpreadWindow {
     offset: usize,
     /// PageId → (revision, 表示用画像)。revision が変わったら再合成。
     images: HashMap<PageId, (u64, Arc<RenderImage>)>,
-    /// PageId → 表示用画像のピクセル寸法（マウス→画像座標の変換用）
-    render_dims: HashMap<PageId, (u32, u32)>,
+    /// PageId → (revision, 表示用画像のピクセル寸法)。マウス→画像座標の変換用。
+    /// revision が変わったら再算出する（履歴が変われば寸法も変わり得るため。
+    /// リサイズ適用後は一覧の W×H 表示も必ず新しい値になる）。
+    render_dims: HashMap<PageId, (u64, (u32, u32))>,
     /// PageId → (revision, パネル用サムネイル画像)
     thumbs: HashMap<PageId, (u64, Arc<RenderImage>)>,
     /// 選択中の編集ツール
@@ -993,22 +995,28 @@ impl SpreadWindow {
             return Some(cached.clone());
         }
         let rendered = self.book.render_page(id)?;
-        self.render_dims.insert(id, (rendered.width(), rendered.height()));
+        self.render_dims.insert(id, (revision, (rendered.width(), rendered.height())));
         let image = Arc::new(to_render_image(rendered));
         self.images.insert(id, (revision, image.clone()));
         Some(image)
     }
 
-    /// 画像ピクセル寸法。キャッシュ優先、無ければ合成（履歴 revision キャッシュ）して載せる。
+    /// 画像ピクセル寸法。revision が一致するキャッシュがあればそのまま使い、
+    /// 変わっていれば合成（履歴 revision キャッシュ）し直して載せる。
+    /// revision 照合なので、適用経路が無効化を忘れても古い寸法は残らない
+    /// （リサイズ適用後にページ一覧の W×H が更新されない問題の対策）。
     fn page_render_dims(&mut self, id: PageId) -> (u32, u32) {
-        if let Some(&dims) = self.render_dims.get(&id) {
-            return dims;
+        let revision = self.book.page(id).map(|p| p.revision()).unwrap_or(0);
+        if let Some(&(cached_rev, dims)) = self.render_dims.get(&id) {
+            if cached_rev == revision {
+                return dims;
+            }
         }
         let dims = match self.book.render_page(id) {
             Some(img) => (img.width(), img.height()),
             None => (1, 1),
         };
-        self.render_dims.insert(id, dims);
+        self.render_dims.insert(id, (revision, dims));
         dims
     }
 
