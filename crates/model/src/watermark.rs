@@ -7,10 +7,13 @@
 //! 方針:
 //! - **マスク推定**「透かしは全ページで一定・内容はページごとに変化する」性質を使い、
 //!   切り出し（同じ正規化矩形）をページ間で位置合わせ（±[`ALIGN_RANGE`]px 相関探索）した上で、
-//!   画素ごと「紙地より暗い（平均偏差 ≥ [`MASK_DEV_THRESHOLD`]）かつ
+//!   画素ごと「紙地または局所周囲から乖離している（平均偏差 ≥ [`MASK_DEV_THRESHOLD`]）かつ
 //!   ページ間ばらつきが小さい（< [`MASK_SPREAD_THRESHOLD`]）」画素を透かしとする。
-//!   1 枚だけの切り出しは「紙地（明るい側 95 パーセンタイル）から暗い画素」を仮マスクにする
-//!   （内容の文字も暗いので誤って含む。サンプル追加で解消）。
+//!   透かしは墨のように**紙より暗い**ものに限らない（白浮き・光沢・淡い模様・内容の上に
+//!   重なる場合も対象）。紙地との比較に加えて局所窓メディアン（[`MASK_LOCAL_HALF`]）との
+//!   差分も見るため、周囲の写真などと同程度の明るさでもコントラストで分離できる。
+//!   1 枚だけの切り出しは同じ判定で仮マスクを作る（内容の文字も暗いので誤って含む。
+//!   サンプル追加で解消）。
 //! - **除去（インペイント）** マスク内のみを、マスク外の周囲画素から Telea の
 //!   Fast Marching Method で埋める（境界から距離順に確定させ、確定済み画素を
 //!   等輝度線方向・距離・レベルセット距離で重み付き平均して伝播）。マスク外は一切触らない。
@@ -21,10 +24,12 @@ use image::{DynamicImage, Rgb, RgbImage};
 
 /// 推定時の最大辺（px）。切り出しはここへ縮小してから解析する（高速化・メモリ削減）。
 const ESTIMATE_MAX_EDGE: u32 = 400;
-/// マスク判定: 紙地（明るい側 95 パーセンタイル）よりこれ以上暗い画素を候補にする
-/// （平均偏差の下限）。
-const MASK_DEV_THRESHOLD: u8 = 25;
-/// マスク判定: ページ間のばらつき（最大−最小）がこれ**未満**の画素を透かしとみなす
+/// マスク判定: 紙地（ヒストグラム最頻値 = モード）または局所窓メディアンから
+/// これ以上乖離した画素を候補にする（平均偏差の下限。暗い/明るい両方向）。
+/// ページ間ばらつきフィルタ（[`MASK_SPREAD_THRESHOLD`]）と組み合わせるので、
+/// 淡い透かし（紙と数階調しか違わない）も拾えるよう 25 → 15 に下げている。
+const MASK_DEV_THRESHOLD: u8 = 15;
+/// ページ間のばらつき（最大−最小）がこれ**未満**の画素を透かしとみなす
 /// （内容はページごとに変化するのでばらつきが大きく、透かしは一定なので小さい）。
 const MASK_SPREAD_THRESHOLD: u8 = 35;
 /// ページ間の位置合わせの探索範囲（±px）。
@@ -34,6 +39,21 @@ const ALIGN_RANGE: i32 = 4;
 const PRESENT_DEV: u8 = 12;
 /// マスクの α を「透かし」とみなすしきい値。
 const MASK_ALPHA_THRESHOLD: u8 = 128;
+/// マスク推定時の局所窓半幅（窓は (2×これ+1)² px）。紙地と同程度の明るさの
+/// 透かしを、周囲の内容（写真等）との局所コントラストで検出するための参照値。
+const MASK_LOCAL_HALF: i32 = 2;
+/// 種マスクの 8 近傍拡張（[`grow_mask`]）の値許容差（±）。淡い透かしで紙地との
+/// 偏差が小さくても、端の検出分と同じ値クラスのまとまりとして全域を覆えるようにする。
+const MASK_GROW_TOL: u8 = 30;
+/// 紙地との輝度差がこれ以下の画素は「背景（内容のエッジ等）」としてマスク候補から外す。
+/// 局所コントラスト項は内容ブロックの隣の紙地も拾ってしまうため、
+/// 紙地とほぼ同値の画素を除くと、内容の縁の誤検出が防げる。
+const MASK_PAPER_MARGIN: u8 = 5;
+/// 領域拡張（[`grow_mask`]）の対象にするページ間ばらつきの上限。
+/// 拡張は同値クラスで 8 近傍を連鎖するため、種検出（[`MASK_SPREAD_THRESHOLD`]）より
+/// 厳しくしておかないと、ばらつきが偶然小さい内容（写真のなめらかな濃淡等）へ
+/// 連鎖して誤除去してしまう。真の透かしはページ間でほぼ完全一致（ばらつき ≈ 0）。
+const MASK_GROW_SPREAD: u8 = 10;
 
 /// 推定した透かしのテンプレート。
 ///
@@ -58,8 +78,9 @@ pub struct WatermarkTemplate {
 /// 複数ページの切り出し（同じ正規化矩形の位置）から透かしマスクを推定する。
 ///
 /// 切り出しは各ページの同じ正規化位置を矩形で切り取った画像。ページ数は 1 枚以上。
-/// 1 枚だけの場合は「紙地より暗い画素」を仮マスクにし、複数枚の場合は位置合わせ後に
-/// ページ間ばらつきで内容と透かしを分類する。マスクは 1px 膨張してエッジを覆う。
+/// 1 枚だけの場合は「紙地または局所周囲から乖離した画素」を仮マスクにし、複数枚の場合は
+/// 位置合わせ後にページ間ばらつきで内容と透かしを分類する。その後、種マスクを
+/// 同値クラスの低ばらつき領域へ 8 近傍拡張し、最後に 1px 膨張してエッジを覆う。
 /// 透かしとみなす画素が 1 つも無ければ None。
 pub fn estimate_template(
     crops: &[DynamicImage],
@@ -82,13 +103,23 @@ pub fn estimate_template(
     let mut mask = vec![0u8; (rw as usize) * (rh as usize)];
 
     if prepared.len() == 1 {
-        // 1 枚だけ: 紙地から MASK_DEV_THRESHOLD 以上暗い画素を仮マスクにする
+        // 1 枚だけ: 紙地または局所周囲から乖離した画素を仮マスクにする
         // （内容の文字も暗いので誤って含む。サンプル追加で解消される）
         for (i, &v) in alums[0].iter().enumerate() {
-            if paper.saturating_sub(v) >= MASK_DEV_THRESHOLD {
+            let x = (i % rw as usize) as i64;
+            let y = (i / rw as usize) as i64;
+            // 紙地の画素（誤差 5 以内）は内容のエッジで局所コントラストが大きくても
+            // 種にしない（内容ブロックの縁の紙地が誤検出されるのを防ぐ）
+            if paper.abs_diff(v) >= MASK_DEV_THRESHOLD
+                || (paper.abs_diff(v) > MASK_PAPER_MARGIN
+                    && local_median_luma(&alums[0], rw, rh, x, y).abs_diff(v) >= MASK_DEV_THRESHOLD)
+            {
                 mask[i] = 1;
             }
         }
+        // シングルは全画素が候補（ページ間ばらつきを判定できないため）
+        let candidates = vec![1u8; (rw as usize) * (rh as usize)];
+        grow_mask(&mut mask, &candidates, &alums[0], rw, rh, paper);
     } else {
         // 複数枚: 参照（先頭）に対してシフトを探索し、共通領域で画素ごとに分類する
         let shifts: Vec<(i32, i32)> = prepared[1..]
@@ -114,6 +145,9 @@ pub fn estimate_template(
         if x1 <= x0 || y1 <= y0 {
             return None;
         }
+        // 領域拡張用: ページ間ばらつきが小さい画素（成長候補 = 極小ばらつき）と各画素の平均値
+        let mut grow_cand = vec![0u8; (rw as usize) * (rh as usize)];
+        let mut means = vec![0u8; (rw as usize) * (rh as usize)];
         let mut values: Vec<u8> = Vec::with_capacity(prepared.len());
         for gy in y0..y1 {
             for gx in x0..x1 {
@@ -135,12 +169,30 @@ pub fn estimate_template(
                 }
                 let mean = (sum / values.len() as u32) as u8;
                 let spread = mx - mn;
-                if paper.saturating_sub(mean) >= MASK_DEV_THRESHOLD && spread < MASK_SPREAD_THRESHOLD
+                if spread < MASK_SPREAD_THRESHOLD
+                    // 紙地とほぼ同値（±MASK_PAPER_MARGIN）の画素は背景扱いで候補にしない
+                    && paper.abs_diff(mean) > MASK_PAPER_MARGIN
                 {
-                    mask[(gy * rw as i64 + gx) as usize] = 1;
+                    means[(gy * rw as i64 + gx) as usize] = mean;
+                    if spread < MASK_GROW_SPREAD {
+                        grow_cand[(gy * rw as i64 + gx) as usize] = 1;
+                    }
+                    // 紙地からの乖離（暗い/明るい両方向）に加え、局所周囲（参照ページの
+                    // メディアン窓）とのコントラストも見る。内容の上に重なった淡い透かしは、
+                    // 明るさが紙地と同程度でも周囲から浮いていればここで検出できる。
+                    if paper.abs_diff(mean) >= MASK_DEV_THRESHOLD
+                        || local_median_luma(&alums[0], rw, rh, gx, gy).abs_diff(mean)
+                            >= MASK_DEV_THRESHOLD
+                    {
+                        mask[(gy * rw as i64 + gx) as usize] = 1;
+                    }
                 }
             }
         }
+        // 検出できた種（端・模様の一部）から、同じ値クラスの低ばらつき領域へ拡張する。
+        // 拡張対象はページ間ばらつきが極小（MASK_GROW_SPREAD 未満）の画素に限る
+        // （ばらつきが偶然小さい内容へ連鎖して誤除去するのを防ぐ）。
+        grow_mask(&mut mask, &grow_cand, &means, rw, rh, paper);
     }
 
     // 1px 膨張（8 近傍）してエッジを覆う
@@ -219,21 +271,110 @@ fn luma_of(r: u8, g: u8, b: u8) -> u8 {
     ((r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000) as u8
 }
 
-/// 紙地の明るさ = 明るい側 95 パーセンタイル（これより暗い画素が透かし候補）。
+/// ヒストグラムから紙地の明るさを求める（明るい側 ≥128 の最頻値 = モード）。
+///
+/// 旧実装の「明るい側 95 パーセンタイル」は、**紙より明るい**透かし（白浮き・光沢）が
+/// 面積の 5% を超えるとパーセンタイルが透かし側に寄ってしまい、透かしを「紙地」と
+/// 誤認して本物の紙地（相対的に暗い）をすべて透かし扱いしてしまう。面積の大半を
+/// 占める「紙地」を拾うには最頻値（明るい側から優先）が頑健。
+fn paper_from_hist(hist: &[u32; 256]) -> u8 {
+    let mut best_v = 127u8;
+    let mut best_n = 0u32;
+    for (v, &count) in hist.iter().enumerate().skip(128) {
+        if count > best_n {
+            best_n = count;
+            best_v = v as u8;
+        }
+    }
+    if best_n == 0 {
+        // 明るい側に画素が無い（暗い原稿）場合は全体の最頻値へフォールバック
+        for (v, &count) in hist.iter().enumerate() {
+            if count > best_n {
+                best_n = count;
+                best_v = v as u8;
+            }
+        }
+    }
+    best_v
+}
+
+/// 切り出し内の紙地の明るさ（[`paper_from_hist`]）。
 fn paper_luminance(lum: &[u8]) -> u8 {
     let mut hist = [0u32; 256];
     for &v in lum {
         hist[v as usize] += 1;
     }
-    let total = lum.len() as u64;
-    let mut acc = 0u64;
-    for (v, &count) in hist.iter().enumerate() {
-        acc += count as u64;
-        if acc * 100 >= total * 95 {
-            return v as u8;
+    paper_from_hist(&hist)
+}
+
+/// 画素 (x, y) 周辺の (2×[`MASK_LOCAL_HALF`]+1)² 窓の輝度メディアン。
+/// 切り出し端では窓が欠ける（クランプ）ので、そのぶん小さな窓で求める。
+/// 透かしが紙地と同程度の明るさでも、周囲の内容（写真等）との局所コントラストで
+/// 検出するための参照値。
+fn local_median_luma(lum: &[u8], w: u32, h: u32, x: i64, y: i64) -> u8 {
+    let mut vals = Vec::with_capacity(
+        (2 * MASK_LOCAL_HALF + 1) as usize * (2 * MASK_LOCAL_HALF + 1) as usize,
+    );
+    for dy in -MASK_LOCAL_HALF..=MASK_LOCAL_HALF {
+        for dx in -MASK_LOCAL_HALF..=MASK_LOCAL_HALF {
+            let nx = x + dx as i64;
+            let ny = y + dy as i64;
+            if nx >= 0 && ny >= 0 && nx < w as i64 && ny < h as i64 {
+                vals.push(lum[(ny * w as i64 + nx) as usize]);
+            }
         }
     }
-    255
+    vals.sort_unstable();
+    vals[vals.len() / 2]
+}
+
+/// 種マスクを 8 近傍で拡張する（BFS）。
+///
+/// 「候補（シングルは全画素 / マルチはページ間ばらつきが小さい画素）」かつ
+/// 値が現在のセルと ±[`MASK_GROW_TOL`] 以内なら同じ透かし領域として採用する。
+/// 淡い透かしは内部がほぼ平坦で紙地からの偏差が小さいため端だけでは検出しきれないが、
+/// 端の検出分を種に、同じ値クラスのまとまりとして帯全体を覆えるようにする
+/// （内容の上に重なった場合でも、周囲の内容画素はページ間ばらつきが大きく
+/// 候補にならないため混入しない）。
+fn grow_mask(mask: &mut [u8], candidates: &[u8], values: &[u8], rw: u32, rh: u32, paper: u8) {
+    let mut queue: Vec<usize> = mask
+        .iter()
+        .enumerate()
+        .filter(|&(_, &m)| m == 1)
+        .map(|(i, _)| i)
+        .collect();
+    let mut qi = 0usize;
+    while qi < queue.len() {
+        let idx = queue[qi];
+        qi += 1;
+        let v = values[idx];
+        let x = (idx % rw as usize) as i64;
+        let y = (idx / rw as usize) as i64;
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = x + dx as i64;
+                let ny = y + dy as i64;
+                if nx < 0 || ny < 0 || nx >= rw as i64 || ny >= rh as i64 {
+                    continue;
+                }
+                let ni = (ny * rw as i64 + nx) as usize;
+                if mask[ni] == 1 || candidates[ni] == 0 {
+                    continue;
+                }
+                // 紙地とほぼ同値（背景）へは拡張しない
+                if paper.abs_diff(values[ni]) <= MASK_PAPER_MARGIN {
+                    continue;
+                }
+                if values[ni].abs_diff(v) <= MASK_GROW_TOL {
+                    mask[ni] = 1;
+                    queue.push(ni);
+                }
+            }
+        }
+    }
 }
 
 /// 参照 (ref) に対する 2 枚目 (other) の最適シフト（±[`ALIGN_RANGE`]px、SSD 最小）。
@@ -400,7 +541,7 @@ fn bilinear_alpha(alpha: &[u8], grid_w: u32, gx: f32, gy: f32) -> f32 {
     top * (1.0 - ty) + bot * ty
 }
 
-/// 矩形領域の紙地の明るさ（明るい側 95 パーセンタイルの輝度）。
+/// 矩形領域の紙地の明るさ（[`paper_from_hist`]）。
 fn rect_paper_luminance(rgba: &image::RgbaImage, rx0: u32, ry0: u32, rw: u32, rh: u32) -> u8 {
     let mut hist = [0u32; 256];
     for y in ry0..ry0 + rh {
@@ -409,15 +550,7 @@ fn rect_paper_luminance(rgba: &image::RgbaImage, rx0: u32, ry0: u32, rw: u32, rh
             hist[luma_of(p[0], p[1], p[2]) as usize] += 1;
         }
     }
-    let total = (rw as u64) * (rh as u64);
-    let mut acc = 0u64;
-    for (v, &count) in hist.iter().enumerate() {
-        acc += count as u64;
-        if acc * 100 >= total * 95 {
-            return v as u8;
-        }
-    }
-    255
+    paper_from_hist(&hist)
 }
 
 /// Telea の Fast Marching Method（FMM）によるインペイント。
@@ -882,6 +1015,147 @@ mod tests {
         let t = estimate_template(&crops, 0.35, 0.45, 0.3, 0.12).unwrap();
         let (glyph_masked, glyph_total) = cell_frac(&t, in_rect);
         assert!(glyph_masked as f32 / glyph_total as f32 >= 0.8);
+    }
+
+    /// 紙地より明るい（白浮きした）透かしも、暗い方向と同じようにマスクされる。
+    /// 旧判定は「紙地より暗い」方向しか見ないため、紙(210)より明るい透かし(245)は
+    /// 検出できなかった。
+    #[test]
+    fn estimate_detects_watermark_brighter_than_paper() {
+        fn white_page(w: u32, h: u32, seed: u64) -> DynamicImage {
+            let mut img = DynamicImage::ImageRgb8(paper_content(w, h, seed));
+            // 紙地を 22 段暗くして（232 → 210）、透かしを紙より明るくする
+            let rgb = img.as_mut_rgb8().unwrap();
+            for p in rgb.pixels_mut() {
+                *p = Rgb([
+                    p[0].saturating_sub(22),
+                    p[1].saturating_sub(22),
+                    p[2].saturating_sub(22),
+                ]);
+            }
+            composite_watermark(&mut img, (0.35, 0.45, 0.3, 0.12), [245, 245, 245]);
+            img
+        }
+        let crops: Vec<DynamicImage> = [1u64, 7, 13]
+            .iter()
+            .map(|&seed| crop_rect(&white_page(400, 600, seed)))
+            .collect();
+        let t = estimate_template(&crops, 0.35, 0.45, 0.3, 0.12).unwrap();
+        let (band, total) = cell_frac(&t, in_rect);
+        assert!(total > 0);
+        assert!(
+            band as f32 / total as f32 >= 0.9,
+            "紙より明るい透かしもマスクされる: {band}/{total}"
+        );
+        let (outside, outside_total) = cell_frac(&t, |fx, fy| {
+            fx >= 0.08
+                && fx <= 0.92
+                && ((fy >= 0.05 && fy <= 0.35) || (fy >= 0.62 && fy <= 0.92))
+        });
+        assert!(
+            outside as f32 / outside_total as f32 <= 0.1,
+            "内容・紙地はマスクされない: {outside}/{outside_total}"
+        );
+    }
+
+    /// 紙地と数階調しか違わない淡い透かし（232 の紙に 215）もマスクされる。
+    /// 旧閾値 25 では偏差 17 は拾えなかった（15 へ引き下げて対応）。
+    #[test]
+    fn estimate_detects_faint_watermark_near_paper() {
+        fn faint_page(w: u32, h: u32, seed: u64) -> DynamicImage {
+            let mut img = DynamicImage::ImageRgb8(paper_content(w, h, seed));
+            composite_watermark(&mut img, (0.35, 0.45, 0.3, 0.12), [215, 215, 215]);
+            img
+        }
+        let crops: Vec<DynamicImage> = [1u64, 7, 13]
+            .iter()
+            .map(|&seed| crop_rect(&faint_page(400, 600, seed)))
+            .collect();
+        let t = estimate_template(&crops, 0.35, 0.45, 0.3, 0.12).unwrap();
+        let (band, total) = cell_frac(&t, in_rect);
+        assert!(total > 0);
+        assert!(
+            band as f32 / total as f32 >= 0.9,
+            "紙地近傍の淡い透かしをマスク: {band}/{total}"
+        );
+        let (outside, outside_total) = cell_frac(&t, |fx, fy| {
+            fx >= 0.08
+                && fx <= 0.92
+                && ((fy >= 0.05 && fy <= 0.35) || (fy >= 0.62 && fy <= 0.92))
+        });
+        assert!(
+            outside as f32 / outside_total as f32 <= 0.1,
+            "内容・紙地はマスクされない: {outside}/{outside_total}"
+        );
+    }
+
+    /// ページごとに模様が変わる「内容（写真）」の上に重なった淡い透かしでも、
+    /// 透かし領域だけマスクされ、内容側はマスクされない。
+    /// 写真はページ間で必ず 60 段は値が離れるよう作る（ばらつき > 閾値で除外される）。
+    #[test]
+    fn estimate_detects_light_watermark_over_image_content() {
+        fn photo_page(w: u32, h: u32, seed: u64) -> DynamicImage {
+            let mut img = DynamicImage::ImageRgb8(paper_content(w, h, seed));
+            let (w, h) = (img.width(), img.height());
+            // 写真領域（透かし矩形の下側 2/3 に重なる）: ページ間で同じ位置の
+            // 画素値が必ず 30 段ずつずれる（ばらつき = 60 > MASK_SPREAD_THRESHOLD）
+            let (px0, py0) = ((0.35 * w as f32) as u32, (0.50 * h as f32) as u32);
+            let (pw, ph) = ((0.3 * w as f32) as u32, (0.13 * h as f32) as u32);
+            {
+                let rgb = img.as_mut_rgb8().unwrap();
+                let off = 30 * (seed % 4) as u8;
+                for y in py0..py0 + ph {
+                    for x in px0..px0 + pw {
+                        let v = 60 + ((x * 13 + y * 17) % 73) as u8 + off;
+                        rgb.put_pixel(x, y, Rgb([v, v, v]));
+                    }
+                }
+            }
+            // 淡い透かし帯を写真の上に重ねる。左半分は 215（紙 232 から偏差 17 = 種検出）・
+            // 右半分は 218（偏差 14 = 種にはならないが、215 側から同値クラス拡張で覆われる）
+            let (bx0, by0) = ((0.35 * w as f32) as u32, (0.50 * h as f32) as u32);
+            let (bw, bh) = ((0.3 * w as f32) as u32, (0.075 * h as f32) as u32);
+            {
+                let rgb = img.as_mut_rgb8().unwrap();
+                for y in by0..by0 + bh {
+                    for x in bx0..bx0 + bw {
+                        let v = if (x - bx0) * 2 < bw { 215 } else { 218 };
+                        rgb.put_pixel(x, y, Rgb([v, v, v]));
+                    }
+                }
+            }
+            img
+        }
+        // 透かし矩形は高さ 0.18（写真域まで含む）
+        let crop = |img: &DynamicImage| {
+            let (w, h) = (img.width(), img.height());
+            let x0 = (0.35 * w as f32) as u32;
+            let y0 = (0.45 * h as f32) as u32;
+            DynamicImage::ImageRgba8(
+                image::imageops::crop_imm(img, x0, y0, (0.3 * w as f32) as u32, (0.18 * h as f32) as u32)
+                    .to_image(),
+            )
+        };
+        let crops: Vec<DynamicImage> = [1u64, 7, 13]
+            .iter()
+            .map(|&seed| crop(&photo_page(400, 600, seed)))
+            .collect();
+        let t = estimate_template(&crops, 0.35, 0.45, 0.3, 0.18).unwrap();
+        // 透かし帯: ページ y 0.50..0.575 → 矩形（y 0.45..0.63）内 fy 0.278..0.694
+        let (band, total) = cell_frac(&t, |_fx, fy| fy >= 0.278 && fy <= 0.694);
+        assert!(total > 0);
+        assert!(
+            band as f32 / total as f32 >= 0.9,
+            "内容の上に重なった淡い透かし帯をマスク: {band}/{total}"
+        );
+        // 帯の外（写真のみ・紙と内容のみ）はほとんどマスクされない
+        let (outside, outside_total) =
+            cell_frac(&t, |_fx, fy| (fy >= 0.78 && fy <= 0.95) || (fy <= 0.2));
+        assert!(outside_total > 0);
+        assert!(
+            outside as f32 / outside_total as f32 <= 0.1,
+            "内容・紙地はマスクされない: {outside}/{outside_total}"
+        );
     }
 
     #[test]
