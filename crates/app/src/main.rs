@@ -9898,22 +9898,34 @@ fn sanitize_file_name(name: &str) -> String {
 }
 
 /// 起動デバッグ用の簡易ログ（本番では無効・後で削除する）。
+/// C:\temp が無い/書けない環境でも残るよう、%TEMP% へフォールバックする。
 fn dbg_log(label: &str, msg: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(r"C:\temp\spread-debug.log")
-    {
-        let _ = writeln!(f, "[{label}] {msg}");
-        let _ = f.flush();
+    let paths = [
+        std::path::PathBuf::from(r"C:\temp\spread-debug.log"),
+        std::env::temp_dir().join("spread-debug.log"),
+    ];
+    for path in paths {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "[{label}] {msg}");
+            let _ = f.flush();
+            return;
+        }
     }
 }
 
 fn main() {
     eprintln!("SPREAD-DEBUG: main reached");
     std::panic::set_hook(Box::new(|info| {
-        dbg_log("panic", &info.to_string());
+        // ターミナル（win-run.sh 経由）とログファイルの両方へ残す。
+        // UI コールバック内の panic はアンワインドできず abort するため、
+        // ここで出さないと原因が失われる。
+        let bt = std::backtrace::Backtrace::force_capture();
+        eprintln!("PANIC: {info}\n{bt}");
+        dbg_log("panic", &format!("{info}\n{bt}"));
     }));
     let args: Vec<String> = std::env::args().skip(1).collect();
     dbg_log("main", "args parsed");
